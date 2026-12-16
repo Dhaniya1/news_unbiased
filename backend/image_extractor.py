@@ -16,9 +16,9 @@ from urllib.parse import urljoin, urlparse
 
 logger = logging.getLogger(__name__)
 
-_REQUEST_TIMEOUT_SECONDS = 3.0
-_GNEWS_RESOLVE_TIMEOUT_SECONDS = 5.0
-_BATCH_TIMEOUT_SECONDS = 8.0
+_REQUEST_TIMEOUT_SECONDS = 2.5
+_GNEWS_RESOLVE_TIMEOUT_SECONDS = 4.0
+_BATCH_TIMEOUT_SECONDS = 5.5
 _MAX_HTML_BYTES = 262_144
 _MAX_GNEWS_HTML_BYTES = 1_048_576
 _MAX_REDIRECTS = 5
@@ -646,7 +646,7 @@ def fetch_opengraph_image(
 
 def fetch_opengraph_images_batch(
     url_by_id: dict[int, str],
-    max_workers: int = 3,
+    max_workers: int = 5,
     per_request_timeout: float = _REQUEST_TIMEOUT_SECONDS,
     batch_timeout: float = _BATCH_TIMEOUT_SECONDS,
 ) -> dict[int, str]:

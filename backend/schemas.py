@@ -41,3 +41,7 @@ class ArticleAnalysisResponse(BaseModel):
     key_indicators: list[str]
     analysis_source: str
     cached: bool = False
+
+
+class ArticleImagesResponse(BaseModel):
+    images: dict[int, str]

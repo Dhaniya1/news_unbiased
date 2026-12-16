@@ -24,6 +24,7 @@ from main import (
     _build_published_order_by,
     _extract_image_url,
     _normalize_published_date,
+    _rss_query_cache,
     app,
 )
 from models import ArticleAnalysis, Articles
@@ -78,6 +79,7 @@ class SearchEndpointTests(unittest.TestCase):
     def setUp(self):
         _negative_cache.clear()
         _resolved_url_cache.clear()
+        _rss_query_cache.clear()
         self.engine = create_engine(
             "sqlite:///:memory:",
             connect_args={"check_same_thread": False},
@@ -626,23 +628,26 @@ class SearchEndpointTests(unittest.TestCase):
 
         self.assertEqual(status, 200)
         self.assertEqual(len(body["articles"]), 3)
+        # RSS image is present immediately on the first response
         self.assertEqual(
             body["articles"][0]["img_url"],
             "https://cdn.publisher.example.com/rss.jpg",
         )
-        self.assertEqual(
-            body["articles"][1]["img_url"],
-            "https://publisher.example.com/assets/og-hero.jpg",
-        )
-        self.assertIsNone(body["articles"][2]["img_url"])
-
-        # RSS-image article must NOT be fetched via OG fallback
+        # Missing images were enriched in BackgroundTasks (non-blocking)
         self.assertNotIn("https://publisher.example.com/with-rss-img", fetched_urls)
         self.assertIn("https://publisher.example.com/needs-og", fetched_urls)
-        # Off-page article should have been backfilled by BackgroundTasks
         self.assertIn("https://publisher.example.com/offpage-og", fetched_urls)
 
         with self.TestingSessionLocal() as db:
+            needs_og_row = (
+                db.query(Articles)
+                .filter(Articles.link == "https://publisher.example.com/needs-og")
+                .one()
+            )
+            self.assertEqual(
+                needs_og_row.img_url,
+                "https://publisher.example.com/assets/og-hero.jpg",
+            )
             offpage_row = (
                 db.query(Articles)
                 .filter(Articles.link == "https://publisher.example.com/offpage-og")
@@ -653,12 +658,12 @@ class SearchEndpointTests(unittest.TestCase):
                 "https://cdn.publisher.example.com/offpage.jpg",
             )
 
-        # Repeat the search: articles with img_url must NOT be re-fetched,
-        # and timeout URL is negatively cached.
+        # Repeat the search: RSS cache hits (feedparser not called), articles with
+        # img_url are returned immediately and NOT re-fetched, and timeout URL is cached.
         fetched_urls.clear()
         with patch(
             "main.feedparser.parse",
-            return_value=SimpleNamespace(entries=feed_entries, bozo=0),
+            side_effect=AssertionError("RSS TTL cache should skip feedparser on repeat"),
         ), patch(
             "image_extractor.socket.getaddrinfo",
             return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
@@ -674,6 +679,14 @@ class SearchEndpointTests(unittest.TestCase):
             body2["articles"][1]["img_url"],
             "https://publisher.example.com/assets/og-hero.jpg",
         )
+
+        # Pagination beyond available rows still returns accurate total_articles
+        status3, body3 = call_asgi_get(
+            "/search", {"query": "India", "skip": 50, "limit": 20}
+        )
+        self.assertEqual(status3, 200)
+        self.assertEqual(body3["articles"], [])
+        self.assertEqual(body3["total_articles"], 4)
 
     def test_google_news_url_resolution_and_ssrf_checks(self):
         import base64
@@ -995,6 +1008,38 @@ class SearchEndpointTests(unittest.TestCase):
                 .count(),
                 1,
             )
+
+    def test_get_article_images_endpoint(self):
+        with self.TestingSessionLocal() as db:
+            a1 = Articles(
+                title="With image",
+                link="https://example.com/with-img",
+                published="2026-12-16T08:00:00Z",
+                content="Body",
+                img_url="https://cdn.example.com/1.jpg",
+            )
+            a2 = Articles(
+                title="Without image",
+                link="https://example.com/no-img",
+                published="2026-12-16T07:00:00Z",
+                content="Body",
+                img_url=None,
+            )
+            db.add_all([a1, a2])
+            db.commit()
+            db.refresh(a1)
+            db.refresh(a2)
+
+        status, body = call_asgi_get(
+            "/articles/images", {"ids": f"{a1.id},{a2.id}"}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            body["images"], {str(a1.id): "https://cdn.example.com/1.jpg"}
+        )
+
+        status_bad, _ = call_asgi_get("/articles/images", {"ids": "abc"})
+        self.assertEqual(status_bad, 422)
 
 
 if __name__ == "__main__":

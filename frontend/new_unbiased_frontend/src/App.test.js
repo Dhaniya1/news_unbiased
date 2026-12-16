@@ -4,15 +4,36 @@ import App from './App';
 describe('News Unbiased search integration', () => {
   beforeEach(() => {
     jest.restoreAllMocks();
+    window.localStorage.clear();
   });
 
-  test('validates blank query without calling fetch', () => {
+  test('switches between light and dark mode and persists preference', () => {
+    render(<App />);
+
+    const appRoot = document.querySelector('.App');
+    expect(appRoot).toHaveAttribute('data-theme', 'light');
+
+    const toggle = screen.getByRole('button', { name: /switch to dark mode/i });
+    fireEvent.click(toggle);
+
+    expect(appRoot).toHaveAttribute('data-theme', 'dark');
+    expect(document.documentElement).toHaveAttribute('data-theme', 'dark');
+    expect(window.localStorage.getItem('news_unbiased_theme')).toBe('dark');
+
+    fireEvent.click(screen.getByRole('button', { name: /switch to light mode/i }));
+    expect(appRoot).toHaveAttribute('data-theme', 'light');
+    expect(window.localStorage.getItem('news_unbiased_theme')).toBe('light');
+  });
+
+  test('validates blank query without calling fetch and hides per-page selector', () => {
     const fetchSpy = jest.spyOn(global, 'fetch');
     render(<App />);
 
     expect(
-      screen.getByText(/enter a topic above to search/i)
+      screen.getByText(/read every headline with context/i)
     ).toBeInTheDocument();
+    expect(screen.getByAltText('News Unbiased logo')).toBeInTheDocument();
+    expect(screen.queryByLabelText(/per page/i)).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /^search$/i }));
 
@@ -20,7 +41,7 @@ describe('News Unbiased search integration', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  test('searches backend, renders clickable grid cards, and opens AI summary & bias popup', async () => {
+  test('searches backend with limit=15, renders clickable grid cards, and opens AI summary & bias popup', async () => {
     let resolveFetch;
     const fetchPromise = new Promise((resolve) => {
       resolveFetch = resolve;
@@ -53,7 +74,7 @@ describe('News Unbiased search integration', () => {
 
     expect(screen.getByRole('status')).toHaveTextContent(/fetching articles/i);
     expect(fetchSpy).toHaveBeenCalledWith(
-      '/search?query=India&skip=0&limit=20',
+      '/search?query=India&skip=0&limit=15',
       expect.objectContaining({ method: 'GET' })
     );
 
@@ -64,7 +85,7 @@ describe('News Unbiased search integration', () => {
         new_articles_saved: 2,
         total_articles: 2,
         skip: 0,
-        limit: 20,
+        limit: 15,
         articles: [
           {
             id: 10,
@@ -96,13 +117,15 @@ describe('News Unbiased search integration', () => {
     const img = screen.getByRole('img', { name: 'India economy expands - Reuters' });
     expect(img).toHaveAttribute('src', 'https://cdn.example.com/india.jpg');
 
-    // Click the first article card to open the AI summary & bias meter popup
     fireEvent.click(
       screen.getByRole('button', { name: /india economy expands - reuters/i })
     );
 
-    const dialog = screen.getByRole('dialog');
-    expect(dialog).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    const analysisPane = screen.getByRole('complementary', {
+      name: /india economy expands - reuters/i,
+    });
+    expect(analysisPane).toBeInTheDocument();
 
     await waitFor(() => {
       expect(
@@ -123,11 +146,15 @@ describe('News Unbiased search integration', () => {
     expect(visitButton).toHaveAttribute('href', 'https://news.google.com/rss/articles/10');
     expect(visitButton).toHaveAttribute('target', '_blank');
 
-    fireEvent.click(screen.getByRole('button', { name: /close popup/i }));
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /close analysis panel/i }));
+    expect(
+      screen.queryByRole('complementary', {
+        name: /india economy expands - reuters/i,
+      })
+    ).not.toBeInTheDocument();
   });
 
-  test('paginates with skip and limit parameters', async () => {
+  test('paginates with skip and default limit=15', async () => {
     const fetchSpy = jest
       .spyOn(global, 'fetch')
       .mockResolvedValueOnce({
@@ -137,7 +164,7 @@ describe('News Unbiased search integration', () => {
           new_articles_saved: 1,
           total_articles: 25,
           skip: 0,
-          limit: 20,
+          limit: 15,
           articles: [
             {
               id: 25,
@@ -155,8 +182,8 @@ describe('News Unbiased search integration', () => {
           query: 'India',
           new_articles_saved: 0,
           total_articles: 25,
-          skip: 20,
-          limit: 20,
+          skip: 15,
+          limit: 15,
           articles: [
             {
               id: 5,
@@ -194,7 +221,7 @@ describe('News Unbiased search integration', () => {
 
     expect(fetchSpy).toHaveBeenNthCalledWith(
       2,
-      '/search?query=India&skip=20&limit=20',
+      '/search?query=India&skip=15&limit=15',
       expect.objectContaining({ method: 'GET' })
     );
     expect(screen.getByText(/page 2 of 2/i)).toBeInTheDocument();
@@ -217,7 +244,7 @@ describe('News Unbiased search integration', () => {
           new_articles_saved: 0,
           total_articles: 0,
           skip: 0,
-          limit: 20,
+          limit: 15,
           articles: [],
         }),
       });
@@ -241,5 +268,65 @@ describe('News Unbiased search integration', () => {
       expect(screen.getByText(/no articles found for/i)).toBeInTheDocument();
     });
     expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  test('polls background images for articles initially missing img_url', async () => {
+    jest.useFakeTimers();
+
+    const fetchSpy = jest
+      .spyOn(global, 'fetch')
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          query: 'India',
+          new_articles_saved: 1,
+          total_articles: 1,
+          skip: 0,
+          limit: 15,
+          articles: [
+            {
+              id: 77,
+              title: 'Delayed image article',
+              link: 'https://example.com/77',
+              published: '2026-12-16T08:00:00Z',
+              content: 'Summary',
+              img_url: null,
+            },
+          ],
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          images: { 77: 'https://cdn.example.com/77.jpg' },
+        }),
+      });
+
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'India' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Delayed image article')).toBeInTheDocument();
+    });
+    expect(
+      screen.queryByRole('img', { name: 'Delayed image article' })
+    ).not.toBeInTheDocument();
+
+    jest.advanceTimersByTime(2300);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('img', { name: 'Delayed image article' })
+      ).toHaveAttribute('src', 'https://cdn.example.com/77.jpg');
+    });
+
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      2,
+      '/articles/images?ids=77',
+      expect.objectContaining({ method: 'GET' })
+    );
+
+    jest.useRealTimers();
   });
 });

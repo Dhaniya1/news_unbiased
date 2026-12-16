@@ -69,3 +69,14 @@ export async function analyzeArticle({ articleId, force = false, signal } = {}) 
     }
   );
 }
+
+export async function fetchArticleImages({ ids, signal } = {}) {
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return { images: {} };
+  }
+  const params = new URLSearchParams({ ids: ids.join(',') });
+  return requestJson(`${API_BASE_URL}/articles/images?${params.toString()}`, {
+    method: 'GET',
+    signal,
+  });
+}

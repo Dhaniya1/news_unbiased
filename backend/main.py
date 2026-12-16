@@ -4,8 +4,11 @@ import html
 import json
 import logging
 import re
+import threading
+import time
 from typing import Any
 from urllib.parse import quote
+import urllib.request
 
 from ai_analyzer import analyze_article_with_gemini, fetch_article_text_for_analysis
 import feedparser
@@ -14,7 +17,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from image_extractor import fetch_opengraph_images_batch, is_valid_public_image_url
 from models import ArticleAnalysis, Articles
-from schemas import ArticleAnalysisResponse, SearchResponse
+from schemas import ArticleAnalysisResponse, ArticleImagesResponse, SearchResponse
 from sqlalchemy import DateTime, case, cast, func, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
@@ -38,6 +41,11 @@ _RFC2822_DATE_PATTERN = (
     r"^([A-Za-z]{3},\s+)?\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}(:\d{2})?"
     r"(\s+([A-Za-z]{1,5}|[+-]\d{4}))?$"
 )
+
+_RSS_CACHE_TTL_SECONDS = 180.0
+_RSS_CACHE_MAX_SIZE = 200
+_rss_query_cache: dict[str, float] = {}
+_rss_cache_lock = threading.Lock()
 
 
 def _entry_get(entry: Any, key: str, default: Any = None) -> Any:
@@ -204,11 +212,6 @@ def _save_new_articles(db: Session, entries: list[Any]) -> int:
 
         content = _entry_get(entry, "summary") or _entry_get(entry, "description") or ""
         rss_img_url = _extract_image_url(entry, content)
-        logger.info(
-            "RSS image check link=%s found_img_url=%s",
-            link,
-            rss_img_url,
-        )
         candidates.append(
             {
                 "title": _entry_get(entry, "title", ""),
@@ -268,69 +271,96 @@ def _collect_missing_image_links(entries: list[Any]) -> list[str]:
     return links
 
 
-def _enrich_articles_with_og_images(db: Session, articles: list[Articles]) -> None:
-    """Populate missing img_url values on returned articles via Open Graph fallback."""
-    missing_map = {
-        article.id: article.link
-        for article in articles
-        if article.id is not None and not article.img_url and article.link
-    }
-    logger.info(
-        "OG enrichment check: total_page_articles=%d missing_img_count=%d",
-        len(articles),
-        len(missing_map),
-    )
-    if not missing_map:
-        return
+def _is_rss_cached(query_key: str) -> bool:
+    now = time.monotonic()
+    with _rss_cache_lock:
+        expires_at = _rss_query_cache.get(query_key)
+        if expires_at is None:
+            return False
+        if now >= expires_at:
+            _rss_query_cache.pop(query_key, None)
+            return False
+        return True
 
-    extracted = fetch_opengraph_images_batch(missing_map)
-    logger.info(
-        "OG enrichment batch complete: requested=%d extracted=%d",
-        len(missing_map),
-        len(extracted),
-    )
-    if not extracted:
-        return
 
-    article_by_id = {article.id: article for article in articles}
-    updated = False
-    for article_id, img_url in extracted.items():
-        target = article_by_id.get(article_id)
-        if target is not None and not target.img_url:
-            target.img_url = img_url
-            updated = True
-            logger.info("Assigned img_url=%s to article id=%s", img_url, article_id)
-
-    if not updated:
-        return
-
-    try:
-        db.commit()
-        logger.info("Committed %d fallback img_url updates to database", len(extracted))
-    except SQLAlchemyError:
-        db.rollback()
-        logger.exception("Database error while saving fallback img_url values")
+def _mark_rss_cached(query_key: str) -> None:
+    now = time.monotonic()
+    with _rss_cache_lock:
+        if len(_rss_query_cache) >= _RSS_CACHE_MAX_SIZE:
+            oldest = next(iter(_rss_query_cache), None)
+            if oldest is not None:
+                _rss_query_cache.pop(oldest, None)
+        _rss_query_cache[query_key] = now + _RSS_CACHE_TTL_SECONDS
 
 
 def _backfill_missing_images(session_factory: sessionmaker, links: list[str]) -> None:
-    """Background task to populate missing img_url values for off-page RSS articles."""
+    """Background task to populate missing img_url values without blocking /search."""
     if not links:
         return
 
     db = session_factory()
     try:
         rows = (
-            db.query(Articles)
+            db.query(Articles.id, Articles.link)
             .filter(Articles.link.in_(links), Articles.img_url.is_(None))
-            .limit(30)
+            .limit(20)
             .all()
         )
-        _enrich_articles_with_og_images(db, rows)
+        missing_map = {row.id: row.link for row in rows if row.id is not None and row.link}
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("Database error loading articles for background img_url backfill")
+        db.close()
+        return
+    finally:
+        # Release the DB connection before performing external HTTP fetches.
+        db.close()
+
+    if not missing_map:
+        return
+
+    extracted = fetch_opengraph_images_batch(missing_map)
+    if not extracted:
+        return
+
+    db = session_factory()
+    try:
+        for article_id, img_url in extracted.items():
+            db.query(Articles).filter(
+                Articles.id == article_id, Articles.img_url.is_(None)
+            ).update({"img_url": img_url}, synchronize_session=False)
+        db.commit()
+        logger.info("Background backfill committed %d img_url updates", len(extracted))
     except SQLAlchemyError:
         db.rollback()
         logger.exception("Database error during background img_url backfill")
     finally:
         db.close()
+
+
+def _fetch_and_parse_rss(rss_url: str) -> tuple[Any, float, float]:
+    """Fetch RSS XML and parse with feedparser, returning (feed, request_ms, parse_ms)."""
+    if getattr(feedparser.parse, "__module__", "") != "feedparser.api":
+        t_parse0 = time.perf_counter()
+        feed = feedparser.parse(rss_url)
+        parse_ms = (time.perf_counter() - t_parse0) * 1000.0
+        return feed, 0.0, parse_ms
+
+    t_req0 = time.perf_counter()
+    req = urllib.request.Request(rss_url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            rss_bytes = resp.read()
+        request_ms = (time.perf_counter() - t_req0) * 1000.0
+    except Exception as exc:
+        request_ms = (time.perf_counter() - t_req0) * 1000.0
+        logger.warning("RSS HTTP request failed after %.1f ms: %s", request_ms, exc)
+        return feedparser.FeedParserDict(entries=[], bozo=1, bozo_exception=exc), request_ms, 0.0
+
+    t_parse0 = time.perf_counter()
+    feed = feedparser.parse(rss_bytes)
+    parse_ms = (time.perf_counter() - t_parse0) * 1000.0
+    return feed, request_ms, parse_ms
 
 
 @app.get("/search", response_model=SearchResponse)
@@ -343,31 +373,47 @@ def search(
     ),
     db: Session = Depends(get_db),
 ):
+    t_total0 = time.perf_counter()
     cleaned_query = query.strip()
     if not cleaned_query:
         raise HTTPException(
             status_code=422, detail="Query parameter must not be empty or whitespace."
         )
 
-    rss_url = f"https://news.google.com/rss/search?q={quote(cleaned_query)}"
-    feed = feedparser.parse(rss_url)
-    entries = list(_entry_get(feed, "entries", []) or [])
+    cache_key = cleaned_query.lower()
+    rss_cache_hit = _is_rss_cached(cache_key)
+    rss_request_ms = 0.0
+    rss_parse_ms = 0.0
+    dedup_save_ms = 0.0
+    entries: list[Any] = []
+    saved_article = 0
 
-    if _entry_get(feed, "bozo", False) and not entries:
-        logger.warning(
-            "RSS feed parse issue for query=%r: %s",
-            cleaned_query,
-            _entry_get(feed, "bozo_exception"),
-        )
+    if not rss_cache_hit:
+        rss_url = f"https://news.google.com/rss/search?q={quote(cleaned_query)}"
+        feed, rss_request_ms, rss_parse_ms = _fetch_and_parse_rss(rss_url)
+        entries = list(_entry_get(feed, "entries", []) or [])
+        bozo = bool(_entry_get(feed, "bozo", False))
 
-    try:
-        saved_article = _save_new_articles(db, entries)
-    except SQLAlchemyError as exc:
-        db.rollback()
-        logger.exception("Database error while saving articles for query=%r", cleaned_query)
-        raise HTTPException(
-            status_code=500, detail="Database error while saving articles."
-        ) from exc
+        if bozo and not entries:
+            logger.warning(
+                "RSS feed parse issue for query=%r: %s",
+                cleaned_query,
+                _entry_get(feed, "bozo_exception"),
+            )
+
+        t_save0 = time.perf_counter()
+        try:
+            saved_article = _save_new_articles(db, entries)
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.exception("Database error while saving articles for query=%r", cleaned_query)
+            raise HTTPException(
+                status_code=500, detail="Database error while saving articles."
+            ) from exc
+        dedup_save_ms = (time.perf_counter() - t_save0) * 1000.0
+
+        if not (bozo and not entries):
+            _mark_rss_cached(cache_key)
 
     escaped_query = (
         cleaned_query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -375,19 +421,30 @@ def search(
     search_pattern = f"%{escaped_query}%"
 
     try:
-        base_query = db.query(Articles).filter(
-            or_(
-                Articles.title.ilike(search_pattern, escape="\\"),
-                Articles.content.ilike(search_pattern, escape="\\"),
-            )
+        filter_expr = or_(
+            Articles.title.ilike(search_pattern, escape="\\"),
+            Articles.content.ilike(search_pattern, escape="\\"),
         )
-        total_articles = base_query.count()
-        articles = (
-            base_query.order_by(*_build_published_order_by(db))
+        total_count_col = func.count().over().label("total_count")
+
+        t_fetch0 = time.perf_counter()
+        rows = (
+            db.query(Articles, total_count_col)
+            .filter(filter_expr)
+            .order_by(*_build_published_order_by(db))
             .offset(skip)
             .limit(limit)
             .all()
         )
+        db_query_ms = (time.perf_counter() - t_fetch0) * 1000.0
+
+        articles = [row[0] for row in rows]
+        if rows:
+            total_articles = int(rows[0][1])
+        elif skip > 0:
+            total_articles = db.query(Articles).filter(filter_expr).count()
+        else:
+            total_articles = 0
     except SQLAlchemyError as exc:
         db.rollback()
         logger.exception("Database error while querying articles for query=%r", cleaned_query)
@@ -395,22 +452,45 @@ def search(
             status_code=500, detail="Database error while retrieving articles."
         ) from exc
 
-    _enrich_articles_with_og_images(db, articles)
+    # Enrich missing images asynchronously after returning search results immediately.
+    page_missing_links = [
+        article.link for article in articles if not article.img_url and article.link
+    ]
+    off_page_links = [
+        link
+        for link in _collect_missing_image_links(entries)
+        if link not in {article.link for article in articles if article.link}
+    ]
+    backfill_links = list(dict.fromkeys([*page_missing_links, *off_page_links]))
+    if backfill_links:
+        session_factory = sessionmaker(
+            bind=db.get_bind(),
+            autoflush=False,
+            autocommit=False,
+            expire_on_commit=False,
+        )
+        background_tasks.add_task(
+            _backfill_missing_images, session_factory, backfill_links
+        )
 
-    if saved_article > 0:
-        returned_links = {article.link for article in articles if article.link}
-        off_page_links = [
-            link
-            for link in _collect_missing_image_links(entries)
-            if link not in returned_links
-        ]
-        if off_page_links:
-            session_factory = sessionmaker(
-                bind=db.get_bind(), autoflush=False, autocommit=False
-            )
-            background_tasks.add_task(
-                _backfill_missing_images, session_factory, off_page_links
-            )
+    total_ms = (time.perf_counter() - t_total0) * 1000.0
+    logger.info(
+        "SEARCH_PROFILE query=%r skip=%d limit=%d cache_hit=%s entries=%d saved=%d total=%d | "
+        "rss_request_ms=%.1f rss_parse_ms=%.1f dedup_save_ms=%.1f "
+        "db_query_ms=%.1f total_ms=%.1f",
+        cleaned_query,
+        skip,
+        limit,
+        rss_cache_hit,
+        len(entries),
+        saved_article,
+        total_articles,
+        rss_request_ms,
+        rss_parse_ms,
+        dedup_save_ms,
+        db_query_ms,
+        total_ms,
+    )
 
     return {
         "query": cleaned_query,
@@ -419,6 +499,50 @@ def search(
         "skip": skip,
         "limit": limit,
         "articles": articles,
+    }
+
+
+@app.get("/articles/images", response_model=ArticleImagesResponse)
+def get_article_images(
+    ids: str = Query(..., min_length=1, description="Comma-separated article IDs"),
+    db: Session = Depends(get_db),
+):
+    raw_parts = [part.strip() for part in ids.split(",") if part.strip()]
+    if not raw_parts or len(raw_parts) > 100:
+        raise HTTPException(
+            status_code=422,
+            detail="Provide between 1 and 100 comma-separated article IDs.",
+        )
+
+    try:
+        article_ids = list(dict.fromkeys(int(part) for part in raw_parts))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422, detail="Article IDs must be valid integers."
+        ) from exc
+
+    if any(aid <= 0 for aid in article_ids):
+        raise HTTPException(
+            status_code=422, detail="Article IDs must be positive integers."
+        )
+
+    try:
+        rows = (
+            db.query(Articles.id, Articles.img_url)
+            .filter(Articles.id.in_(article_ids), Articles.img_url.isnot(None))
+            .all()
+        )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error while loading article images")
+        raise HTTPException(
+            status_code=500, detail="Database error while loading article images."
+        ) from exc
+
+    return {
+        "images": {
+            row.id: row.img_url for row in rows if row.id is not None and row.img_url
+        }
     }
 
 

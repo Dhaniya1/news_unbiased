@@ -1,8 +1,31 @@
 import { useEffect, useRef, useState } from 'react';
-import { analyzeArticle, searchArticles } from './api/newsApi';
+import { analyzeArticle, fetchArticleImages, searchArticles } from './api/newsApi';
+import logo from './assets/logo.jpg';
 import './App.css';
 
-const PAGE_SIZE_OPTIONS = [10, 20, 50];
+const PAGE_SIZE = 15;
+const THEME_STORAGE_KEY = 'news_unbiased_theme';
+const SUGGESTED_TOPICS = [
+  'India',
+  'Technology',
+  'Global Economy',
+  'Climate',
+  'World Politics',
+  'Artificial Intelligence',
+];
+const IMAGE_POLL_DELAYS_MS = [2200, 5000];
+
+function getInitialTheme() {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'dark' || saved === 'light') {
+      return saved;
+    }
+  } catch (err) {
+    // Ignore storage access errors.
+  }
+  return 'light';
+}
 
 function formatPublishedDate(published) {
   if (!published) {
@@ -86,53 +109,61 @@ function getBiasLevelLabel(biasScore) {
   return { label: 'High Bias', className: 'bias-high' };
 }
 
-function ArticleCard({ article, onSelect }) {
+function ArticleCard({ article, index, isSelected, onSelect }) {
   const [imgFailed, setImgFailed] = useState(false);
+  const [imgLoaded, setImgLoaded] = useState(false);
   const source = extractArticleSource(article.title, article.link);
   const imageUrl = extractArticleImage(article);
   const showImage = Boolean(imageUrl && !imgFailed);
+
+  useEffect(() => {
+    setImgFailed(false);
+    setImgLoaded(false);
+  }, [imageUrl]);
 
   return (
     <li className="article-grid-item">
       <button
         type="button"
-        className="article-card article-card-button"
+        className={`article-card article-card-button ${isSelected ? 'is-selected' : ''}`}
+        aria-pressed={isSelected}
         onClick={() => onSelect(article)}
       >
         <div className="article-media">
           {showImage ? (
-            <img
-              className="article-image"
-              src={imageUrl}
-              alt={article.title || 'Article image'}
-              loading="lazy"
-              onError={() => setImgFailed(true)}
-            />
+            <>
+              {!imgLoaded && <div className="article-image-shimmer" aria-hidden="true" />}
+              <img
+                className={`article-image ${imgLoaded ? 'is-loaded' : 'is-loading'}`}
+                src={imageUrl}
+                alt={article.title || 'Article image'}
+                loading={index < 6 ? 'eager' : 'lazy'}
+                decoding="async"
+                onLoad={() => setImgLoaded(true)}
+                onError={() => setImgFailed(true)}
+              />
+            </>
           ) : (
             <div className="article-image-placeholder" aria-hidden="true">
-              <svg
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                className="placeholder-icon"
-              >
-                <rect x="3" y="4" width="18" height="16" rx="2" />
-                <circle cx="8.5" cy="9.5" r="1.5" />
-                <path d="M21 15l-5-5L5 20" />
-              </svg>
+              <img src={logo} alt="" className="placeholder-logo" />
             </div>
           )}
         </div>
 
         <div className="article-body">
-          <h2 className="article-title">{article.title || 'Untitled article'}</h2>
-
-          <div className="article-meta">
+          <div className="article-top-meta">
             {source && <span className="article-source">{source}</span>}
             <time className="article-date" dateTime={article.published || undefined}>
               {formatPublishedDate(article.published)}
             </time>
+          </div>
+
+          <h2 className="article-title">{article.title || 'Untitled article'}</h2>
+
+          <div className="article-card-footer">
+            <span className="card-cta">
+              {isSelected ? 'Viewing AI analysis' : 'AI summary & bias check'}
+            </span>
           </div>
         </div>
       </button>
@@ -140,7 +171,7 @@ function ArticleCard({ article, onSelect }) {
   );
 }
 
-function ArticleModal({
+function ArticleAnalysisPanel({
   article,
   analysis,
   loading,
@@ -182,182 +213,178 @@ function ArticleModal({
   const biasMeta = getBiasLevelLabel(biasScore);
 
   return (
-    <div
-      className="modal-backdrop"
-      role="presentation"
-      onClick={(event) => {
-        if (event.target === event.currentTarget) {
-          onClose();
-        }
-      }}
+    <aside
+      className="analysis-pane"
+      aria-label="Article AI analysis"
+      aria-labelledby="analysis-article-title"
     >
-      <div
-        className="modal-card"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="modal-article-title"
-      >
+      <div className="analysis-pane-topbar">
+        <span className="analysis-pane-eyebrow">AI Article Analysis</span>
         <button
           type="button"
-          className="modal-close-button"
+          className="pane-close-button"
           onClick={onClose}
-          aria-label="Close popup"
+          aria-label="Close analysis panel"
         >
           &times;
         </button>
+      </div>
 
-        {showImage && (
-          <div className="modal-media">
-            <img
-              className="modal-image"
-              src={imageUrl}
-              alt={article.title || 'Article image'}
-              onError={() => setImgFailed(true)}
-            />
+      {showImage && (
+        <div className="pane-media">
+          <img
+            className="pane-image"
+            src={imageUrl}
+            alt={article.title || 'Article image'}
+            onError={() => setImgFailed(true)}
+          />
+        </div>
+      )}
+
+      <div className="pane-body">
+        <div className="article-top-meta">
+          {source && <span className="article-source">{source}</span>}
+          <time className="article-date" dateTime={article.published || undefined}>
+            {formatPublishedDate(article.published)}
+          </time>
+        </div>
+
+        <h2 id="analysis-article-title" className="pane-title">
+          {article.title || 'Untitled article'}
+        </h2>
+
+        {loading && (
+          <div className="status-banner status-loading" role="status">
+            Generating AI summary and bias analysis...
           </div>
         )}
 
-        <div className="modal-body">
-          <div className="article-meta">
-            {source && <span className="article-source">{source}</span>}
-            <time className="article-date" dateTime={article.published || undefined}>
-              {formatPublishedDate(article.published)}
-            </time>
+        {error && (
+          <div className="status-banner status-error" role="alert">
+            <span>{error}</span>
+            <button
+              type="button"
+              className="retry-button"
+              onClick={onRetry}
+              disabled={loading}
+            >
+              Retry
+            </button>
           </div>
+        )}
 
-          <h2 id="modal-article-title" className="modal-title">
-            {article.title || 'Untitled article'}
-          </h2>
+        {analysis && !loading && (
+          <div className="analysis-sections">
+            <section className="analysis-section">
+              <div className="analysis-header-row">
+                <h3 className="analysis-heading">AI Summary</h3>
+                <span className="analysis-source-pill">
+                  {analysis.analysis_source === 'full_article'
+                    ? 'Full article'
+                    : 'Headline & snippet'}
+                </span>
+              </div>
+              <p className="analysis-summary-text">{analysis.summary}</p>
+            </section>
 
-          {loading && (
-            <div className="status-banner status-loading" role="status">
-              Generating AI summary and bias analysis...
-            </div>
-          )}
+            <section className="analysis-section" aria-label="Bias meter">
+              <h3 className="analysis-heading">Bias Meter</h3>
 
-          {error && (
-            <div className="status-banner status-error" role="alert">
-              <span>{error}</span>
-              <button
-                type="button"
-                className="retry-button"
-                onClick={onRetry}
-                disabled={loading}
-              >
-                Retry
-              </button>
-            </div>
-          )}
-
-          {analysis && !loading && (
-            <div className="analysis-sections">
-              <section className="analysis-section">
-                <div className="analysis-header-row">
-                  <h3 className="analysis-heading">AI Summary</h3>
-                  <span className="analysis-source-pill">
-                    {analysis.analysis_source === 'full_article'
-                      ? 'Full article'
-                      : 'Headline & snippet'}
-                  </span>
+              <div className="meter-block">
+                <div className="meter-label-row">
+                  <span>Political Leaning</span>
+                  <strong>
+                    {analysis.bias_leaning} (
+                    {leaningScore > 0 ? `+${leaningScore}` : leaningScore})
+                  </strong>
                 </div>
-                <p className="analysis-summary-text">{analysis.summary}</p>
-              </section>
-
-              <section className="analysis-section" aria-label="Bias meter">
-                <h3 className="analysis-heading">Bias Meter</h3>
-
-                <div className="meter-block">
-                  <div className="meter-label-row">
-                    <span>Political Leaning</span>
-                    <strong>
-                      {analysis.bias_leaning} ({leaningScore > 0 ? `+${leaningScore}` : leaningScore})
-                    </strong>
-                  </div>
-                  <div className="leaning-track" aria-label={`Political leaning: ${analysis.bias_leaning}`}>
-                    <div className="leaning-center-tick" />
-                    <div
-                      className="leaning-marker"
-                      style={{ left: `${leaningPercent}%` }}
-                      title={`Leaning score: ${leaningScore}`}
-                    />
-                  </div>
-                  <div className="leaning-scale-labels">
-                    <span>Left</span>
-                    <span>Center</span>
-                    <span>Right</span>
-                  </div>
-                </div>
-
-                <div className="meter-block">
-                  <div className="meter-label-row">
-                    <span>Bias Intensity</span>
-                    <strong>
-                      {biasScore}% ({biasMeta.label})
-                    </strong>
-                  </div>
+                <div
+                  className="leaning-track"
+                  aria-label={`Political leaning: ${analysis.bias_leaning}`}
+                >
+                  <div className="leaning-center-tick" />
                   <div
-                    className="bias-progress-track"
-                    role="progressbar"
-                    aria-valuenow={biasScore}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-label="Bias intensity score"
-                  >
-                    <div
-                      className={`bias-progress-fill ${biasMeta.className}`}
-                      style={{ width: `${biasScore}%` }}
-                    />
-                  </div>
+                    className="leaning-marker"
+                    style={{ left: `${leaningPercent}%` }}
+                    title={`Leaning score: ${leaningScore}`}
+                  />
                 </div>
+                <div className="leaning-scale-labels">
+                  <span>Left</span>
+                  <span>Center</span>
+                  <span>Right</span>
+                </div>
+              </div>
 
-                <p className="bias-explanation">{analysis.bias_explanation}</p>
+              <div className="meter-block">
+                <div className="meter-label-row">
+                  <span>Bias Intensity</span>
+                  <strong>
+                    {biasScore}% ({biasMeta.label})
+                  </strong>
+                </div>
+                <div
+                  className="bias-progress-track"
+                  role="progressbar"
+                  aria-valuenow={biasScore}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label="Bias intensity score"
+                >
+                  <div
+                    className={`bias-progress-fill ${biasMeta.className}`}
+                    style={{ width: `${biasScore}%` }}
+                  />
+                </div>
+              </div>
 
-                {Array.isArray(analysis.key_indicators) &&
-                  analysis.key_indicators.length > 0 && (
-                    <ul className="indicator-list">
-                      {analysis.key_indicators.map((indicator, idx) => (
-                        <li key={idx} className="indicator-chip">
-                          {indicator}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-              </section>
-            </div>
-          )}
+              <p className="bias-explanation">{analysis.bias_explanation}</p>
 
-          <div className="modal-footer">
-            {analysis && !loading && (
-              <button
-                type="button"
-                className="reanalyze-button"
-                onClick={onReanalyze}
-              >
-                Re-analyze
-              </button>
-            )}
-            {validLink && (
-              <a
-                className="visit-article-button"
-                href={article.link}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                Visit article
-              </a>
-            )}
+              {Array.isArray(analysis.key_indicators) &&
+                analysis.key_indicators.length > 0 && (
+                  <ul className="indicator-list">
+                    {analysis.key_indicators.map((indicator, idx) => (
+                      <li key={idx} className="indicator-chip">
+                        {indicator}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+            </section>
           </div>
+        )}
+
+        <div className="pane-footer">
+          {analysis && !loading && (
+            <button
+              type="button"
+              className="reanalyze-button"
+              onClick={onReanalyze}
+            >
+              Re-analyze
+            </button>
+          )}
+          {validLink && (
+            <a
+              className="visit-article-button"
+              href={article.link}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Visit article
+            </a>
+          )}
         </div>
       </div>
-    </div>
+    </aside>
   );
 }
 
 function App() {
+  const [theme, setTheme] = useState(getInitialTheme);
   const [queryInput, setQueryInput] = useState('');
   const [activeQuery, setActiveQuery] = useState('');
   const [skip, setSkip] = useState(0);
-  const [limit, setLimit] = useState(20);
   const [articles, setArticles] = useState([]);
   const [totalArticles, setTotalArticles] = useState(0);
   const [newArticlesSaved, setNewArticlesSaved] = useState(0);
@@ -374,6 +401,15 @@ function App() {
   const analysisAbortRef = useRef(null);
 
   useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch (err) {
+      // Ignore storage access errors.
+    }
+  }, [theme]);
+
+  useEffect(() => {
     return () => {
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
@@ -384,7 +420,54 @@ function App() {
     };
   }, []);
 
-  async function runSearch(searchQuery, nextSkip, nextLimit) {
+  const missingImageIdsKey = articles
+    .filter((article) => article.id != null && !extractArticleImage(article))
+    .map((article) => article.id)
+    .join(',');
+
+  useEffect(() => {
+    if (!missingImageIdsKey) {
+      return undefined;
+    }
+
+    const ids = missingImageIdsKey.split(',').map(Number);
+    const controller = new AbortController();
+    const timers = IMAGE_POLL_DELAYS_MS.map((delayMs) =>
+      setTimeout(async () => {
+        if (controller.signal.aborted) {
+          return;
+        }
+        try {
+          const data = await fetchArticleImages({ ids, signal: controller.signal });
+          const imageMap = data && data.images ? data.images : {};
+          if (Object.keys(imageMap).length === 0) {
+            return;
+          }
+          setArticles((prev) =>
+            prev.map((item) =>
+              imageMap[item.id] && !item.img_url
+                ? { ...item, img_url: imageMap[item.id] }
+                : item
+            )
+          );
+          setSelectedArticle((prev) =>
+            prev && imageMap[prev.id] && !prev.img_url
+              ? { ...prev, img_url: imageMap[prev.id] }
+              : prev
+          );
+        } catch (err) {
+          // Ignore background poll cancellation/transient failures cleanly.
+        }
+      }, delayMs)
+    );
+
+    return () => {
+      controller.abort();
+      timers.forEach((timerId) => clearTimeout(timerId));
+    };
+  }, [missingImageIdsKey]);
+
+  async function runSearch(searchQuery, nextSkip) {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
@@ -395,13 +478,15 @@ function App() {
     setError(null);
     setActiveQuery(searchQuery);
     setSkip(nextSkip);
-    setLimit(nextLimit);
+    setSelectedArticle(null);
+    setAnalysisLoading(false);
+    setAnalysisError(null);
 
     try {
       const data = await searchArticles({
         query: searchQuery,
         skip: nextSkip,
-        limit: nextLimit,
+        limit: PAGE_SIZE,
         signal: controller.signal,
       });
 
@@ -415,7 +500,6 @@ function App() {
         typeof data.new_articles_saved === 'number' ? data.new_articles_saved : 0
       );
       setSkip(typeof data.skip === 'number' ? data.skip : nextSkip);
-      setLimit(typeof data.limit === 'number' ? data.limit : nextLimit);
       setHasSearched(true);
     } catch (err) {
       if (err && err.name === 'AbortError') {
@@ -478,13 +562,17 @@ function App() {
     loadArticleAnalysis(article);
   }
 
-  function handleCloseModal() {
+  function handleClosePanel() {
     if (analysisAbortRef.current) {
       analysisAbortRef.current.abort();
     }
     setSelectedArticle(null);
     setAnalysisLoading(false);
     setAnalysisError(null);
+  }
+
+  function handleToggleTheme() {
+    setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
   }
 
   function handleSubmit(event) {
@@ -494,51 +582,52 @@ function App() {
       setError('Please enter a search query.');
       return;
     }
-    runSearch(cleaned, 0, limit);
+    runSearch(cleaned, 0);
   }
 
-  function handleLimitChange(event) {
-    const nextLimit = Number(event.target.value);
-    setLimit(nextLimit);
-    if (activeQuery) {
-      runSearch(activeQuery, 0, nextLimit);
-    }
+  function handleTopicClick(topic) {
+    setQueryInput(topic);
+    runSearch(topic, 0);
   }
 
   function handlePreviousPage() {
     if (!activeQuery || loading || skip <= 0) {
       return;
     }
-    runSearch(activeQuery, Math.max(0, skip - limit), limit);
+    runSearch(activeQuery, Math.max(0, skip - PAGE_SIZE));
   }
 
   function handleNextPage() {
-    if (!activeQuery || loading || skip + limit >= totalArticles) {
+    if (!activeQuery || loading || skip + PAGE_SIZE >= totalArticles) {
       return;
     }
-    runSearch(activeQuery, skip + limit, limit);
+    runSearch(activeQuery, skip + PAGE_SIZE);
   }
 
   function handleRetry() {
     if (!activeQuery || loading) {
       return;
     }
-    runSearch(activeQuery, skip, limit);
+    runSearch(activeQuery, skip);
   }
 
-  const currentPage = Math.floor(skip / limit) + 1;
-  const totalPages = Math.max(1, Math.ceil(totalArticles / limit));
+  const currentPage = Math.floor(skip / PAGE_SIZE) + 1;
+  const totalPages = Math.max(1, Math.ceil(totalArticles / PAGE_SIZE));
   const startItem = articles.length > 0 ? skip + 1 : 0;
   const endItem = skip + articles.length;
+  const isSplitOpen = Boolean(selectedArticle && articles.length > 0);
 
   return (
-    <div className="App">
-      <header className="App-header">
-        <div className="header-inner">
-          <h1 className="brand-title">News Unbiased</h1>
-          <p className="brand-subtitle">
-            Search live news coverage aggregated from Google News RSS
-          </p>
+    <div className="App" data-theme={theme}>
+      <header className="topbar">
+        <div className="topbar-inner">
+          <div className="brand-lockup">
+            <img src={logo} alt="News Unbiased logo" className="brand-logo" />
+            <div className="brand-text">
+              <span className="brand-name">News Unbiased</span>
+              <span className="brand-tag">Independent News Lens</span>
+            </div>
+          </div>
 
           <form className="search-form" onSubmit={handleSubmit} role="search">
             <label htmlFor="search-query" className="sr-only">
@@ -548,36 +637,53 @@ function App() {
               id="search-query"
               type="search"
               className="search-input"
-              placeholder="Search topics (e.g. India, technology, climate)..."
+              placeholder="Search topics, events, or regions..."
               value={queryInput}
               onChange={(event) => setQueryInput(event.target.value)}
             />
-
-            <label htmlFor="page-limit" className="limit-label">
-              Per page
-              <select
-                id="page-limit"
-                className="limit-select"
-                value={limit}
-                onChange={handleLimitChange}
-                disabled={loading}
-              >
-                {PAGE_SIZE_OPTIONS.map((option) => (
-                  <option key={option} value={option}>
-                    {option}
-                  </option>
-                ))}
-              </select>
-            </label>
-
             <button type="submit" className="search-button" disabled={loading}>
               {loading ? 'Searching...' : 'Search'}
             </button>
           </form>
+
+          <button
+            type="button"
+            className="theme-toggle"
+            onClick={handleToggleTheme}
+            aria-label={
+              theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'
+            }
+            aria-pressed={theme === 'dark'}
+          >
+            <span className="theme-toggle-icon" aria-hidden="true">
+              {theme === 'light' ? '🌙' : '☀️'}
+            </span>
+            <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
+          </button>
         </div>
+
+        <nav className="topic-ribbon" aria-label="Trending topics">
+          <div className="topic-ribbon-inner">
+            {SUGGESTED_TOPICS.map((topic) => {
+              const isActive =
+                activeQuery && activeQuery.toLowerCase() === topic.toLowerCase();
+              return (
+                <button
+                  key={topic}
+                  type="button"
+                  className={`topic-pill ${isActive ? 'is-active' : ''}`}
+                  onClick={() => handleTopicClick(topic)}
+                  disabled={loading}
+                >
+                  {topic}
+                </button>
+              );
+            })}
+          </div>
+        </nav>
       </header>
 
-      <main className="main-content">
+      <main className={`main-content ${isSplitOpen ? 'is-split-view' : ''}`}>
         {error && (
           <div className="status-banner status-error" role="alert">
             <span>{error}</span>
@@ -601,9 +707,16 @@ function App() {
         )}
 
         {!loading && !error && !hasSearched && (
-          <div className="empty-state">
-            Enter a topic above to search and browse the latest articles.
-          </div>
+          <section className="hero-card">
+            <div className="hero-logo-wrap">
+              <img src={logo} alt="" className="hero-logo" aria-hidden="true" />
+            </div>
+            <h1 className="hero-heading">Read every headline with context.</h1>
+            <p className="hero-copy">
+              Enter a topic above to search live news coverage, then click any story to
+              view its neutral AI summary and political bias breakdown side-by-side.
+            </p>
+          </section>
         )}
 
         {!loading && !error && hasSearched && articles.length === 0 && (
@@ -613,65 +726,74 @@ function App() {
         )}
 
         {articles.length > 0 && (
-          <>
-            <div className="results-summary">
-              <span>
-                Showing {startItem}&ndash;{endItem} of {totalArticles} results for{' '}
-                <strong>&ldquo;{activeQuery}&rdquo;</strong>
-              </span>
-              <span className="saved-badge">
-                {newArticlesSaved} new {newArticlesSaved === 1 ? 'article' : 'articles'} saved
-              </span>
-            </div>
+          <div className={`workspace-layout ${isSplitOpen ? 'has-analysis-pane' : ''}`}>
+            <section className="results-pane">
+              <div className="results-bar">
+                <div className="results-heading-group">
+                  <h1 className="results-heading">{activeQuery}</h1>
+                  <span className="results-count">
+                    Showing {startItem}&ndash;{endItem} of {totalArticles} stories
+                  </span>
+                </div>
+                <span className="saved-badge">
+                  {newArticlesSaved} new {newArticlesSaved === 1 ? 'article' : 'articles'}{' '}
+                  saved
+                </span>
+              </div>
 
-            <ul className="article-grid">
-              {articles.map((article) => (
-                <ArticleCard
-                  key={article.id || article.link}
-                  article={article}
-                  onSelect={handleSelectArticle}
-                />
-              ))}
-            </ul>
+              <ul className="article-grid">
+                {articles.map((article, index) => (
+                  <ArticleCard
+                    key={article.id || article.link}
+                    article={article}
+                    index={index}
+                    isSelected={Boolean(
+                      selectedArticle && selectedArticle.id === article.id
+                    )}
+                    onSelect={handleSelectArticle}
+                  />
+                ))}
+              </ul>
 
-            <nav className="pagination" aria-label="Search results pagination">
-              <button
-                type="button"
-                className="page-button"
-                onClick={handlePreviousPage}
-                disabled={loading || skip <= 0}
-              >
-                Previous
-              </button>
+              <nav className="pagination" aria-label="Search results pagination">
+                <button
+                  type="button"
+                  className="page-button"
+                  onClick={handlePreviousPage}
+                  disabled={loading || skip <= 0}
+                >
+                  Previous
+                </button>
 
-              <span className="page-info">
-                Page {currentPage} of {totalPages}
-              </span>
+                <span className="page-info">
+                  Page {currentPage} of {totalPages}
+                </span>
 
-              <button
-                type="button"
-                className="page-button"
-                onClick={handleNextPage}
-                disabled={loading || skip + limit >= totalArticles}
-              >
-                Next
-              </button>
-            </nav>
-          </>
+                <button
+                  type="button"
+                  className="page-button"
+                  onClick={handleNextPage}
+                  disabled={loading || skip + PAGE_SIZE >= totalArticles}
+                >
+                  Next
+                </button>
+              </nav>
+            </section>
+
+            {isSplitOpen && (
+              <ArticleAnalysisPanel
+                article={selectedArticle}
+                analysis={analysisById[selectedArticle.id] || null}
+                loading={analysisLoading}
+                error={analysisError}
+                onClose={handleClosePanel}
+                onRetry={() => loadArticleAnalysis(selectedArticle)}
+                onReanalyze={() => loadArticleAnalysis(selectedArticle, { force: true })}
+              />
+            )}
+          </div>
         )}
       </main>
-
-      {selectedArticle && (
-        <ArticleModal
-          article={selectedArticle}
-          analysis={analysisById[selectedArticle.id] || null}
-          loading={analysisLoading}
-          error={analysisError}
-          onClose={handleCloseModal}
-          onRetry={() => loadArticleAnalysis(selectedArticle)}
-          onReanalyze={() => loadArticleAnalysis(selectedArticle, { force: true })}
-        />
-      )}
     </div>
   );
 }
