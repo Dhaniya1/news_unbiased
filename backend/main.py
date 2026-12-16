@@ -6,18 +6,33 @@ import logging
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, Optional
 from urllib.parse import quote
 import urllib.request
 
 from ai_analyzer import analyze_article_with_gemini, fetch_article_text_for_analysis
+from auth import (
+    create_access_token,
+    get_current_user,
+    hash_password,
+    verify_password,
+)
 import feedparser
 from dependencies import get_db
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from image_extractor import fetch_opengraph_images_batch, is_valid_public_image_url
-from models import ArticleAnalysis, Articles
-from schemas import ArticleAnalysisResponse, ArticleImagesResponse, SearchResponse
+from models import ArticleAnalysis, Articles, User
+from schemas import (
+    ApiKeyUpdateRequest,
+    ArticleAnalysisResponse,
+    ArticleImagesResponse,
+    AuthResponse,
+    LoginRequest,
+    SearchResponse,
+    SignupRequest,
+    UserResponse,
+)
 from sqlalchemy import DateTime, case, cast, func, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
@@ -30,7 +45,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -567,12 +582,163 @@ def _serialize_analysis(record: ArticleAnalysis, cached: bool) -> dict[str, Any]
     }
 
 
+_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _serialize_user(user: User) -> dict[str, Any]:
+    raw_key = (user.google_api_key or "").strip()
+    hint = f"••••{raw_key[-4:]}" if len(raw_key) >= 4 else None
+    return {
+        "id": user.id,
+        "name": user.name or user.email.split("@", 1)[0],
+        "email": user.email,
+        "has_google_api_key": bool(raw_key),
+        "google_api_key_hint": hint,
+    }
+
+
+@app.post("/auth/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
+def signup(payload: SignupRequest, db: Session = Depends(get_db)):
+    email = payload.email.strip().lower()
+    if not _EMAIL_PATTERN.match(email):
+        raise HTTPException(status_code=422, detail="Please enter a valid email address.")
+
+    display_name = payload.name.strip() or email.split("@", 1)[0]
+    password = payload.password
+    if len(password.strip()) < 8:
+        raise HTTPException(
+            status_code=422, detail="Password must be at least 8 characters long."
+        )
+
+    try:
+        User.__table__.create(bind=db.get_bind(), checkfirst=True)
+        existing = db.query(User).filter(User.email == email).first()
+        if existing is not None:
+            raise HTTPException(
+                status_code=409, detail="An account with this email already exists."
+            )
+
+        user = User(
+            name=display_name,
+            email=email,
+            password_hash=hash_password(password),
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+    except HTTPException:
+        raise
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409, detail="An account with this email already exists."
+        ) from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error during user signup")
+        raise HTTPException(
+            status_code=500, detail="Database error while creating account."
+        ) from exc
+
+    token = create_access_token(user_id=user.id, email=user.email)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": _serialize_user(user),
+    }
+
+
+@app.post("/auth/login", response_model=AuthResponse)
+def login(payload: LoginRequest, db: Session = Depends(get_db)):
+    email = payload.email.strip().lower()
+    if not _EMAIL_PATTERN.match(email):
+        raise HTTPException(status_code=422, detail="Please enter a valid email address.")
+
+    try:
+        User.__table__.create(bind=db.get_bind(), checkfirst=True)
+        user = db.query(User).filter(User.email == email).first()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error during user login")
+        raise HTTPException(
+            status_code=500, detail="Database error while signing in."
+        ) from exc
+
+    if user is None or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    token = create_access_token(user_id=user.id, email=user.email)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": _serialize_user(user),
+    }
+
+
+@app.get("/auth/me", response_model=UserResponse)
+def get_me(current_user: User = Depends(get_current_user)):
+    return _serialize_user(current_user)
+
+
+@app.put("/auth/api-key", response_model=UserResponse)
+def update_api_key(
+    payload: ApiKeyUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    cleaned_key = payload.google_api_key.strip()
+    if len(cleaned_key) < 10:
+        raise HTTPException(
+            status_code=422, detail="Please enter a valid Google API key."
+        )
+
+    try:
+        current_user.google_api_key = cleaned_key
+        db.commit()
+        db.refresh(current_user)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error saving Google API key for user id=%s", current_user.id)
+        raise HTTPException(
+            status_code=500, detail="Database error while saving API key."
+        ) from exc
+
+    return _serialize_user(current_user)
+
+
+@app.delete("/auth/api-key", response_model=UserResponse)
+def remove_api_key(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        current_user.google_api_key = None
+        db.commit()
+        db.refresh(current_user)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error removing Google API key for user id=%s", current_user.id)
+        raise HTTPException(
+            status_code=500, detail="Database error while removing API key."
+        ) from exc
+
+    return _serialize_user(current_user)
+
+
 @app.post("/articles/{article_id}/analyze", response_model=ArticleAnalysisResponse)
 def analyze_article(
     article_id: int,
     force: bool = Query(False, description="Bypass cached analysis and regenerate"),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
+    user_api_key = (current_user.google_api_key or "").strip()
+    if not user_api_key:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No Google API key configured for your account. Add your Google API key in your profile menu to analyze articles.",
+        )
+
     try:
         ArticleAnalysis.__table__.create(bind=db.get_bind(), checkfirst=True)
         article = db.query(Articles).filter(Articles.id == article_id).first()
@@ -611,9 +777,10 @@ def analyze_article(
             title=article.title,
             article_text=article_text,
             analysis_source=analysis_source,
+            api_key=user_api_key,
         )
     except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 

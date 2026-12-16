@@ -40,7 +40,9 @@ async function requestJson(url, options) {
 
   if (!response.ok) {
     const detail = data && formatApiErrorDetail(data.detail);
-    throw new Error(detail || `Request failed with status ${response.status}.`);
+    const error = new Error(detail || `Request failed with status ${response.status}.`);
+    error.status = response.status;
+    throw error;
   }
 
   return data;
@@ -59,12 +61,19 @@ export async function searchArticles({ query, skip = 0, limit = 20, signal } = {
   });
 }
 
-export async function analyzeArticle({ articleId, force = false, signal } = {}) {
+export async function analyzeArticle({
+  articleId,
+  force = false,
+  token = null,
+  signal,
+} = {}) {
   const query = force ? '?force=true' : '';
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
   return requestJson(
     `${API_BASE_URL}/articles/${encodeURIComponent(articleId)}/analyze${query}`,
     {
       method: 'POST',
+      headers,
       signal,
     }
   );
@@ -78,5 +87,47 @@ export async function fetchArticleImages({ ids, signal } = {}) {
   return requestJson(`${API_BASE_URL}/articles/images?${params.toString()}`, {
     method: 'GET',
     signal,
+  });
+}
+
+export async function signupUser({ name, email, password } = {}) {
+  return requestJson(`${API_BASE_URL}/auth/signup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: name || '', email, password }),
+  });
+}
+
+export async function loginUser({ email, password } = {}) {
+  return requestJson(`${API_BASE_URL}/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password }),
+  });
+}
+
+export async function fetchCurrentUser({ token, signal } = {}) {
+  return requestJson(`${API_BASE_URL}/auth/me`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+    signal,
+  });
+}
+
+export async function saveGoogleApiKey({ token, googleApiKey } = {}) {
+  return requestJson(`${API_BASE_URL}/auth/api-key`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ google_api_key: googleApiKey }),
+  });
+}
+
+export async function deleteGoogleApiKey({ token } = {}) {
+  return requestJson(`${API_BASE_URL}/auth/api-key`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
   });
 }

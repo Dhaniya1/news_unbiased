@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from auth import create_access_token
 from dependencies import get_db
 from image_extractor import (
     _decode_legacy_google_news_url,
@@ -27,7 +28,7 @@ from main import (
     _rss_query_cache,
     app,
 )
-from models import ArticleAnalysis, Articles
+from models import ArticleAnalysis, Articles, User
 from sqlalchemy import create_engine
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import OperationalError
@@ -36,10 +37,22 @@ from sqlalchemy.pool import StaticPool
 
 
 def call_asgi_request(
-    method: str, path: str, params: dict | None = None
+    method: str,
+    path: str,
+    params: dict | None = None,
+    body: dict | None = None,
+    headers: list[tuple[bytes, bytes]] | None = None,
 ) -> tuple[int, dict]:
     """Invoke the FastAPI ASGI app directly without httpx."""
     query_string = urlencode(params or {}).encode("utf-8")
+    raw_body = json.dumps(body).encode("utf-8") if body is not None else b""
+    req_headers: list[tuple[bytes, bytes]] = [(b"host", b"testserver")]
+    if body is not None:
+        req_headers.append((b"content-type", b"application/json"))
+        req_headers.append((b"content-length", str(len(raw_body)).encode("utf-8")))
+    if headers:
+        req_headers.extend(headers)
+
     scope = {
         "type": "http",
         "asgi": {"version": "3.0"},
@@ -49,14 +62,19 @@ def call_asgi_request(
         "path": path,
         "raw_path": path.encode("utf-8"),
         "query_string": query_string,
-        "headers": [(b"host", b"testserver")],
+        "headers": req_headers,
         "client": ("127.0.0.1", 12345),
         "server": ("testserver", 80),
     }
 
     messages: list[dict] = []
+    body_sent = False
 
     async def receive():
+        nonlocal body_sent
+        if not body_sent:
+            body_sent = True
+            return {"type": "http.request", "body": raw_body, "more_body": False}
         return {"type": "http.request", "body": b"", "more_body": False}
 
     async def send(message):
@@ -65,10 +83,10 @@ def call_asgi_request(
     asyncio.run(app(scope, receive, send))
 
     start_msg = next(m for m in messages if m["type"] == "http.response.start")
-    body = b"".join(
+    resp_body = b"".join(
         m.get("body", b"") for m in messages if m["type"] == "http.response.body"
     )
-    return start_msg["status"], json.loads(body.decode("utf-8"))
+    return start_msg["status"], json.loads(resp_body.decode("utf-8"))
 
 
 def call_asgi_get(path: str, params: dict | None = None) -> tuple[int, dict]:
@@ -903,17 +921,46 @@ class SearchEndpointTests(unittest.TestCase):
             db.refresh(art)
             article_id = art.id
 
-        # Unknown article returns 404
-        status_404, _ = call_asgi_request("POST", "/articles/999999/analyze")
-        self.assertEqual(status_404, 404)
+        # Unauthenticated request returns 401
+        status_401, _ = call_asgi_request("POST", f"/articles/{article_id}/analyze")
+        self.assertEqual(status_401, 401)
 
-        # Missing GEMINI_API_KEY returns 503
-        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False):
-            status_503, body_503 = call_asgi_request(
-                "POST", f"/articles/{article_id}/analyze"
+        # Sign up an account without setting an API key yet -> 403
+        _, signup_body = call_asgi_request(
+            "POST",
+            "/auth/signup",
+            body={
+                "name": "Reader",
+                "email": "reader@example.com",
+                "password": "password123",
+            },
+        )
+        auth_header = [
+            (
+                b"authorization",
+                f"Bearer {signup_body['access_token']}".encode("utf-8"),
             )
-        self.assertEqual(status_503, 503)
-        self.assertIn("GEMINI_API_KEY", body_503["detail"])
+        ]
+
+        status_403, body_403 = call_asgi_request(
+            "POST", f"/articles/{article_id}/analyze", headers=auth_header
+        )
+        self.assertEqual(status_403, 403)
+        self.assertIn("Google API key", body_403["detail"])
+
+        # Add user's Google API key -> unknown article now returns 404
+        put_status, _ = call_asgi_request(
+            "PUT",
+            "/auth/api-key",
+            body={"google_api_key": "AIzaSyAccountKey5555"},
+            headers=auth_header,
+        )
+        self.assertEqual(put_status, 200)
+
+        status_404, _ = call_asgi_request(
+            "POST", "/articles/999999/analyze", headers=auth_header
+        )
+        self.assertEqual(status_404, 404)
 
         class FakePageResp:
             def __init__(self, final_url: str, body: str):
@@ -970,7 +1017,7 @@ class SearchEndpointTests(unittest.TestCase):
             "</article></body></html>"
         )
 
-        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False), patch(
+        with patch(
             "image_extractor.socket.getaddrinfo",
             return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
         ), patch(
@@ -980,7 +1027,9 @@ class SearchEndpointTests(unittest.TestCase):
             "ai_analyzer.urllib.request.urlopen",
             side_effect=fake_gemini_urlopen,
         ):
-            status1, body1 = call_asgi_request("POST", f"/articles/{article_id}/analyze")
+            status1, body1 = call_asgi_request(
+                "POST", f"/articles/{article_id}/analyze", headers=auth_header
+            )
 
         self.assertEqual(status1, 200)
         self.assertFalse(body1["cached"])
@@ -990,12 +1039,14 @@ class SearchEndpointTests(unittest.TestCase):
         self.assertEqual(body1["bias_score"], 18)
         self.assertEqual(len(gemini_calls), 1)
 
-        # Second call returns DB-cached result without calling Gemini again
-        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False), patch(
+        # Second call with user's key returns DB-cached result without calling Gemini again
+        with patch(
             "ai_analyzer.urllib.request.urlopen",
             side_effect=AssertionError("Should not call Gemini when cached"),
         ):
-            status2, body2 = call_asgi_request("POST", f"/articles/{article_id}/analyze")
+            status2, body2 = call_asgi_request(
+                "POST", f"/articles/{article_id}/analyze", headers=auth_header
+            )
 
         self.assertEqual(status2, 200)
         self.assertTrue(body2["cached"])
@@ -1040,6 +1091,289 @@ class SearchEndpointTests(unittest.TestCase):
 
         status_bad, _ = call_asgi_get("/articles/images", {"ids": "abc"})
         self.assertEqual(status_bad, 422)
+
+
+class AuthAndApiKeyTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        User.metadata.create_all(bind=self.engine)
+        self.TestingSessionLocal = sessionmaker(
+            bind=self.engine, autoflush=False, autocommit=False
+        )
+
+        def override_get_db():
+            db = self.TestingSessionLocal()
+            try:
+                yield db
+            except Exception:
+                db.rollback()
+                raise
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db] = override_get_db
+
+    def tearDown(self):
+        app.dependency_overrides.clear()
+        User.metadata.drop_all(bind=self.engine)
+        self.engine.dispose()
+
+    def test_signup_login_and_duplicate_email(self):
+        status, signup_body = call_asgi_request(
+            "POST",
+            "/auth/signup",
+            body={
+                "name": "Asha Rao",
+                "email": "Asha@Example.com",
+                "password": "password123",
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(signup_body["token_type"], "bearer")
+        self.assertTrue(signup_body["access_token"])
+        self.assertEqual(signup_body["user"]["email"], "asha@example.com")
+        self.assertFalse(signup_body["user"]["has_google_api_key"])
+        self.assertIsNone(signup_body["user"]["google_api_key_hint"])
+
+        dup_status, _ = call_asgi_request(
+            "POST",
+            "/auth/signup",
+            body={
+                "name": "Another",
+                "email": "asha@example.com",
+                "password": "password123",
+            },
+        )
+        self.assertEqual(dup_status, 409)
+
+        bad_login_status, _ = call_asgi_request(
+            "POST",
+            "/auth/login",
+            body={"email": "asha@example.com", "password": "wrongpassword"},
+        )
+        self.assertEqual(bad_login_status, 401)
+
+        login_status, login_body = call_asgi_request(
+            "POST",
+            "/auth/login",
+            body={"email": "ASHA@example.com", "password": "password123"},
+        )
+        self.assertEqual(login_status, 200)
+        token = login_body["access_token"]
+
+        me_status, me_body = call_asgi_request(
+            "GET",
+            "/auth/me",
+            headers=[(b"authorization", f"Bearer {token}".encode("utf-8"))],
+        )
+        self.assertEqual(me_status, 200)
+        self.assertEqual(me_body["email"], "asha@example.com")
+        self.assertEqual(me_body["name"], "Asha Rao")
+
+    def test_jwt_verification_rejects_missing_tampered_and_expired_tokens(self):
+        missing_status, _ = call_asgi_request("GET", "/auth/me")
+        self.assertEqual(missing_status, 401)
+
+        status, signup_body = call_asgi_request(
+            "POST",
+            "/auth/signup",
+            body={
+                "name": "Token Tester",
+                "email": "token@example.com",
+                "password": "password123",
+            },
+        )
+        self.assertEqual(status, 201)
+        token = signup_body["access_token"]
+        tampered = token[:-1] + ("A" if token[-1] != "A" else "B")
+
+        tampered_status, _ = call_asgi_request(
+            "GET",
+            "/auth/me",
+            headers=[(b"authorization", f"Bearer {tampered}".encode("utf-8"))],
+        )
+        self.assertEqual(tampered_status, 401)
+
+        expired = create_access_token(
+            user_id=signup_body["user"]["id"],
+            email="token@example.com",
+            expires_in=-10,
+        )
+        expired_status, _ = call_asgi_request(
+            "GET",
+            "/auth/me",
+            headers=[(b"authorization", f"Bearer {expired}".encode("utf-8"))],
+        )
+        self.assertEqual(expired_status, 401)
+
+    def test_save_and_delete_google_api_key_masks_value(self):
+        status, signup_body = call_asgi_request(
+            "POST",
+            "/auth/signup",
+            body={
+                "name": "Key User",
+                "email": "key@example.com",
+                "password": "password123",
+            },
+        )
+        self.assertEqual(status, 201)
+        auth_header = [
+            (
+                b"authorization",
+                f"Bearer {signup_body['access_token']}".encode("utf-8"),
+            )
+        ]
+
+        put_status, put_body = call_asgi_request(
+            "PUT",
+            "/auth/api-key",
+            body={"google_api_key": "AIzaSySecretKey123456"},
+            headers=auth_header,
+        )
+        self.assertEqual(put_status, 200)
+        self.assertTrue(put_body["has_google_api_key"])
+        self.assertEqual(put_body["google_api_key_hint"], "••••3456")
+        self.assertNotIn("AIzaSySecretKey123456", json.dumps(put_body))
+
+        del_status, del_body = call_asgi_request(
+            "DELETE",
+            "/auth/api-key",
+            headers=auth_header,
+        )
+        self.assertEqual(del_status, 200)
+        self.assertFalse(del_body["has_google_api_key"])
+        self.assertIsNone(del_body["google_api_key_hint"])
+
+    def test_analyze_article_uses_logged_in_user_google_api_key(self):
+        with self.TestingSessionLocal() as db:
+            article = Articles(
+                title="Policy Vote Scheduled Next Week",
+                link="https://example.com/policy-vote",
+                published="2026-12-16T08:00:00Z",
+                content="Parliament committees met to finalize the amendment text.",
+            )
+            db.add(article)
+            db.commit()
+            db.refresh(article)
+            article_id = article.id
+
+        status, signup_body = call_asgi_request(
+            "POST",
+            "/auth/signup",
+            body={
+                "name": "Analyst",
+                "email": "analyst@example.com",
+                "password": "password123",
+            },
+        )
+        self.assertEqual(status, 201)
+        auth_header = [
+            (
+                b"authorization",
+                f"Bearer {signup_body['access_token']}".encode("utf-8"),
+            )
+        ]
+
+        put_status, _ = call_asgi_request(
+            "PUT",
+            "/auth/api-key",
+            body={"google_api_key": "AIzaSyCustomUserKey9876"},
+            headers=auth_header,
+        )
+        self.assertEqual(put_status, 200)
+
+        captured_headers: dict[str, str] = {}
+
+        class FakeGeminiResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self):
+                return json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "text": json.dumps(
+                                                {
+                                                    "summary": "Committee members reviewed the bill ahead of next week's floor vote.",
+                                                    "bias_score": 22,
+                                                    "bias_leaning": "Center",
+                                                    "leaning_score": 0,
+                                                    "bias_explanation": "Straightforward procedural reporting.",
+                                                }
+                                            )
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+        def fake_urlopen(req, timeout=None):
+            captured_headers.update(
+                {k.lower(): v for k, v in req.header_items()}
+            )
+            return FakeGeminiResponse()
+
+        _, keyless_signup = call_asgi_request(
+            "POST",
+            "/auth/signup",
+            body={
+                "name": "No Key User",
+                "email": "nokey@example.com",
+                "password": "password123",
+            },
+        )
+        keyless_header = [
+            (
+                b"authorization",
+                f"Bearer {keyless_signup['access_token']}".encode("utf-8"),
+            )
+        ]
+
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "ignored-env-key"}, clear=False),
+            patch(
+                "main.fetch_article_text_for_analysis",
+                return_value=("Committee members met to finalize the amendment text.", "rss_snippet"),
+            ),
+            patch("ai_analyzer.urllib.request.urlopen", side_effect=fake_urlopen),
+        ):
+            no_auth_status, _ = call_asgi_request(
+                "POST", f"/articles/{article_id}/analyze"
+            )
+            self.assertEqual(no_auth_status, 401)
+
+            no_key_status, _ = call_asgi_request(
+                "POST",
+                f"/articles/{article_id}/analyze",
+                headers=keyless_header,
+            )
+            self.assertEqual(no_key_status, 403)
+
+            auth_status, analysis_body = call_asgi_request(
+                "POST",
+                f"/articles/{article_id}/analyze",
+                headers=auth_header,
+            )
+
+        self.assertEqual(auth_status, 200)
+        self.assertEqual(
+            captured_headers.get("x-goog-api-key"), "AIzaSyCustomUserKey9876"
+        )
+        self.assertEqual(analysis_body["bias_leaning"], "Center")
+        self.assertEqual(analysis_body["bias_score"], 22)
 
 
 if __name__ == "__main__":

@@ -42,6 +42,8 @@ describe('News Unbiased search integration', () => {
   });
 
   test('searches backend with limit=15, renders clickable grid cards, and opens AI summary & bias popup', async () => {
+    window.localStorage.setItem('news_unbiased_token', 'jwt-user-token');
+
     let resolveFetch;
     const fetchPromise = new Promise((resolve) => {
       resolveFetch = resolve;
@@ -49,6 +51,16 @@ describe('News Unbiased search integration', () => {
 
     const fetchSpy = jest
       .spyOn(global, 'fetch')
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          id: 1,
+          name: 'Meera',
+          email: 'meera@example.com',
+          has_google_api_key: true,
+          google_api_key_hint: '••••1234',
+        }),
+      })
       .mockReturnValueOnce(fetchPromise)
       .mockResolvedValueOnce({
         ok: true,
@@ -67,13 +79,21 @@ describe('News Unbiased search integration', () => {
 
     render(<App />);
 
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/auth/me',
+        expect.objectContaining({ method: 'GET' })
+      );
+    });
+
     fireEvent.change(screen.getByLabelText(/search news topics/i), {
       target: { value: 'India' },
     });
     fireEvent.click(screen.getByRole('button', { name: /^search$/i }));
 
     expect(screen.getByRole('status')).toHaveTextContent(/fetching articles/i);
-    expect(fetchSpy).toHaveBeenCalledWith(
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      2,
       '/search?query=India&skip=0&limit=15',
       expect.objectContaining({ method: 'GET' })
     );
@@ -134,9 +154,14 @@ describe('News Unbiased search integration', () => {
     });
 
     expect(fetchSpy).toHaveBeenNthCalledWith(
-      2,
+      3,
       '/articles/10/analyze',
-      expect.objectContaining({ method: 'POST' })
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({
+          Authorization: 'Bearer jwt-user-token',
+        }),
+      })
     );
     expect(screen.getByText(/Center-Left \(-25\)/i)).toBeInTheDocument();
     expect(screen.getByText(/28% \(Low Bias\)/i)).toBeInTheDocument();
@@ -328,5 +353,223 @@ describe('News Unbiased search integration', () => {
     );
 
     jest.useRealTimers();
+  });
+
+  test('account icon lets user create account, save Google API key, and analyze with JWT', async () => {
+    const fetchSpy = jest
+      .spyOn(global, 'fetch')
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          access_token: 'jwt-token-123',
+          token_type: 'bearer',
+          user: {
+            id: 5,
+            name: 'Priya Nair',
+            email: 'priya@example.com',
+            has_google_api_key: false,
+            google_api_key_hint: null,
+          },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          id: 5,
+          name: 'Priya Nair',
+          email: 'priya@example.com',
+          has_google_api_key: true,
+          google_api_key_hint: '••••9876',
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          query: 'India',
+          new_articles_saved: 1,
+          total_articles: 1,
+          skip: 0,
+          limit: 15,
+          articles: [
+            {
+              id: 88,
+              title: 'Clean Energy Milestone',
+              link: 'https://example.com/88',
+              published: '2026-12-16T08:00:00Z',
+              content: 'Solar capacity reached a new milestone.',
+              img_url: null,
+            },
+          ],
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          article_id: 88,
+          summary: 'Solar generation grew significantly this quarter.',
+          bias_score: 18,
+          bias_leaning: 'Center',
+          leaning_score: 0,
+          bias_explanation: 'Neutral statistical coverage.',
+          analysis_source: 'full_article',
+          cached: false,
+        }),
+      });
+
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Account menu' }));
+    expect(screen.getByText('Add Google API Key')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+    fireEvent.change(screen.getByLabelText('Name'), {
+      target: { value: 'Priya Nair' },
+    });
+    fireEvent.change(screen.getByLabelText('Email'), {
+      target: { value: 'priya@example.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Password'), {
+      target: { value: 'password123' },
+    });
+    fireEvent.submit(
+      screen.getByRole('button', { name: 'Create account', hidden: false })
+    );
+
+    await waitFor(() => {
+      expect(window.localStorage.getItem('news_unbiased_token')).toBe(
+        'jwt-token-123'
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Account menu' }));
+    expect(screen.getByText('Priya Nair')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add Google API Key' }));
+    fireEvent.change(screen.getByLabelText('Google API Key'), {
+      target: { value: 'AIzaSyTest9876' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save key' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Google API Key (••••9876)')).toBeInTheDocument();
+    });
+
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      2,
+      '/auth/api-key',
+      expect.objectContaining({
+        method: 'PUT',
+        headers: expect.objectContaining({
+          Authorization: 'Bearer jwt-token-123',
+        }),
+      })
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'India' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Clean Energy Milestone')).toBeInTheDocument();
+    });
+
+    fireEvent.click(
+      screen.getByRole('button', { name: /Clean Energy Milestone/i })
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('Solar generation grew significantly this quarter.')
+      ).toBeInTheDocument();
+    });
+
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      4,
+      '/articles/88/analyze',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({
+          Authorization: 'Bearer jwt-token-123',
+        }),
+      })
+    );
+
+    fireEvent.mouseDown(document.body);
+    fireEvent.click(screen.getByRole('button', { name: 'Account menu' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Log out' }));
+    expect(window.localStorage.getItem('news_unbiased_token')).toBeNull();
+  });
+
+  test('restores authenticated user from stored JWT token on mount', async () => {
+    window.localStorage.setItem('news_unbiased_token', 'stored-jwt-456');
+
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        id: 9,
+        name: 'Kabir',
+        email: 'kabir@example.com',
+        has_google_api_key: true,
+        google_api_key_hint: '••••4321',
+      }),
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/auth/me',
+        expect.objectContaining({
+          method: 'GET',
+          headers: expect.objectContaining({
+            Authorization: 'Bearer stored-jwt-456',
+          }),
+        })
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Account menu' }));
+    expect(screen.getByText('Kabir')).toBeInTheDocument();
+    expect(screen.getByText('Google API Key (••••4321)')).toBeInTheDocument();
+  });
+
+  test('blocks AI analysis generation when logged out or missing account Google API key', async () => {
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        query: 'India',
+        new_articles_saved: 1,
+        total_articles: 1,
+        skip: 0,
+        limit: 15,
+        articles: [
+          {
+            id: 91,
+            title: 'Energy Summit Begins',
+            link: 'https://example.com/91',
+            published: '2026-12-16T08:00:00Z',
+            content: 'Delegates gathered today.',
+            img_url: null,
+          },
+        ],
+      }),
+    });
+
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'India' }));
+    await waitFor(() => {
+      expect(screen.getByText('Energy Summit Begins')).toBeInTheDocument();
+    });
+
+    fireEvent.click(
+      screen.getByRole('button', { name: /Energy Summit Begins/i })
+    );
+
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /add your google api key/i
+    );
+    expect(
+      screen.getByRole('button', { name: 'Add Google API Key' })
+    ).toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class Article_info(BaseModel):
@@ -45,3 +45,32 @@ class ArticleAnalysisResponse(BaseModel):
 
 class ArticleImagesResponse(BaseModel):
     images: dict[int, str]
+
+
+class SignupRequest(BaseModel):
+    name: str = Field(default="", max_length=100)
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=8, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class ApiKeyUpdateRequest(BaseModel):
+    google_api_key: str = Field(..., min_length=10, max_length=512)
+
+
+class UserResponse(BaseModel):
+    id: int
+    name: str
+    email: str
+    has_google_api_key: bool
+    google_api_key_hint: Optional[str] = None
+
+
+class AuthResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserResponse

@@ -2,12 +2,9 @@ from html.parser import HTMLParser
 import json
 import logging
 import os
-from pathlib import Path
 import urllib.error
 import urllib.request
 from typing import Any
-
-from dotenv import load_dotenv
 
 from image_extractor import (
     _SafeRedirectHandler,
@@ -207,14 +204,14 @@ def analyze_article_with_gemini(
     title: str | None,
     article_text: str,
     analysis_source: str,
+    api_key: str,
 ) -> dict[str, Any]:
-    """Call Google Gemini API to generate a neutral summary and bias metrics."""
-    if "GEMINI_API_KEY" not in os.environ:
-        load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
-
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not configured.")
+    """Call Google Gemini API using the user's API key to generate a summary and bias metrics."""
+    resolved_api_key = (api_key or "").strip()
+    if not resolved_api_key:
+        raise RuntimeError(
+            "Google API key is not configured for this account. Add your Google API key in your profile menu."
+        )
 
     model = os.getenv("GEMINI_MODEL", _DEFAULT_GEMINI_MODEL).strip() or _DEFAULT_GEMINI_MODEL
     endpoint = (
@@ -290,7 +287,7 @@ def analyze_article_with_gemini(
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "x-goog-api-key": api_key,
+            "x-goog-api-key": resolved_api_key,
         },
         method="POST",
     )

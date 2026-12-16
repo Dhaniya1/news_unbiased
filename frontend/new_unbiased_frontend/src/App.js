@@ -1,10 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
-import { analyzeArticle, fetchArticleImages, searchArticles } from './api/newsApi';
+import {
+  analyzeArticle,
+  deleteGoogleApiKey,
+  fetchArticleImages,
+  fetchCurrentUser,
+  loginUser,
+  saveGoogleApiKey,
+  searchArticles,
+  signupUser,
+} from './api/newsApi';
 import logo from './assets/logo.jpg';
 import './App.css';
 
 const PAGE_SIZE = 15;
 const THEME_STORAGE_KEY = 'news_unbiased_theme';
+const TOKEN_STORAGE_KEY = 'news_unbiased_token';
 const SUGGESTED_TOPICS = [
   'India',
   'Technology',
@@ -25,6 +35,14 @@ function getInitialTheme() {
     // Ignore storage access errors.
   }
   return 'light';
+}
+
+function getInitialToken() {
+  try {
+    return window.localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+  } catch (err) {
+    return '';
+  }
 }
 
 function formatPublishedDate(published) {
@@ -109,6 +127,185 @@ function getBiasLevelLabel(biasScore) {
   return { label: 'High Bias', className: 'bias-high' };
 }
 
+function AuthModal({
+  initialMode,
+  pendingApiKeyAfterAuth,
+  onClose,
+  onSuccess,
+}) {
+  const [mode, setMode] = useState(initialMode || 'login');
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    setMode(initialMode || 'login');
+    setError(null);
+  }, [initialMode]);
+
+  useEffect(() => {
+    function handleKeyDown(event) {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
+
+  async function handleSubmit(event) {
+    event.preventDefault();
+    const cleanedEmail = email.trim();
+    if (!cleanedEmail) {
+      setError('Please enter your email address.');
+      return;
+    }
+    if (mode === 'signup' && password.trim().length < 8) {
+      setError('Password must be at least 8 characters long.');
+      return;
+    }
+    if (!password) {
+      setError('Please enter your password.');
+      return;
+    }
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      const data =
+        mode === 'signup'
+          ? await signupUser({ name: name.trim(), email: cleanedEmail, password })
+          : await loginUser({ email: cleanedEmail, password });
+      onSuccess(data);
+    } catch (err) {
+      setError(err && err.message ? err.message : 'Authentication failed.');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div
+      className="auth-backdrop"
+      role="presentation"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        className="auth-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="auth-modal-title"
+      >
+        <button
+          type="button"
+          className="pane-close-button auth-close-button"
+          onClick={onClose}
+          aria-label="Close authentication dialog"
+        >
+          &times;
+        </button>
+
+        <div className="auth-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'login'}
+            className={`auth-tab ${mode === 'login' ? 'is-active' : ''}`}
+            onClick={() => {
+              setMode('login');
+              setError(null);
+            }}
+          >
+            Log in
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'signup'}
+            className={`auth-tab ${mode === 'signup' ? 'is-active' : ''}`}
+            onClick={() => {
+              setMode('signup');
+              setError(null);
+            }}
+          >
+            Create account
+          </button>
+        </div>
+
+        <h2 id="auth-modal-title" className="auth-title">
+          {mode === 'login' ? 'Welcome back' : 'Create your account'}
+        </h2>
+        <p className="auth-subtitle">
+          {pendingApiKeyAfterAuth
+            ? 'Sign in or create an account to save your Google API key.'
+            : 'Access your saved Google API key across sessions.'}
+        </p>
+
+        {error && (
+          <div className="status-banner status-error auth-error" role="alert">
+            <span>{error}</span>
+          </div>
+        )}
+
+        <form className="auth-form" onSubmit={handleSubmit}>
+          {mode === 'signup' && (
+            <div className="auth-field">
+              <label htmlFor="auth-name">Name</label>
+              <input
+                id="auth-name"
+                type="text"
+                placeholder="Your name (optional)"
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+              />
+            </div>
+          )}
+
+          <div className="auth-field">
+            <label htmlFor="auth-email">Email</label>
+            <input
+              id="auth-email"
+              type="email"
+              placeholder="you@example.com"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+            />
+          </div>
+
+          <div className="auth-field">
+            <label htmlFor="auth-password">Password</label>
+            <input
+              id="auth-password"
+              type="password"
+              placeholder={
+                mode === 'signup' ? 'At least 8 characters' : 'Enter your password'
+              }
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+            />
+          </div>
+
+          <button type="submit" className="auth-submit-button" disabled={submitting}>
+            {submitting
+              ? mode === 'login'
+                ? 'Logging in...'
+                : 'Creating account...'
+              : mode === 'login'
+                ? 'Log in'
+                : 'Create account'}
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 function ArticleCard({ article, index, isSelected, onSelect }) {
   const [imgFailed, setImgFailed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
@@ -179,6 +376,7 @@ function ArticleAnalysisPanel({
   onClose,
   onRetry,
   onReanalyze,
+  onOpenApiKeySetup,
 }) {
   const [imgFailed, setImgFailed] = useState(false);
 
@@ -211,6 +409,10 @@ function ArticleAnalysisPanel({
       ? Math.max(0, Math.min(100, analysis.bias_score))
       : 0;
   const biasMeta = getBiasLevelLabel(biasScore);
+
+  const needsApiKey =
+    typeof error === 'string' &&
+    /api key|gemini_api_key|log in|authentication/i.test(error);
 
   return (
     <aside
@@ -262,14 +464,25 @@ function ArticleAnalysisPanel({
         {error && (
           <div className="status-banner status-error" role="alert">
             <span>{error}</span>
-            <button
-              type="button"
-              className="retry-button"
-              onClick={onRetry}
-              disabled={loading}
-            >
-              Retry
-            </button>
+            <div className="error-actions">
+              {needsApiKey && (
+                <button
+                  type="button"
+                  className="retry-button"
+                  onClick={onOpenApiKeySetup}
+                >
+                  Add Google API Key
+                </button>
+              )}
+              <button
+                type="button"
+                className="retry-button"
+                onClick={onRetry}
+                disabled={loading}
+              >
+                Retry
+              </button>
+            </div>
           </div>
         )}
 
@@ -397,8 +610,21 @@ function App() {
   const [analysisLoading, setAnalysisLoading] = useState(false);
   const [analysisError, setAnalysisError] = useState(null);
 
+  const [authToken, setAuthToken] = useState(getInitialToken);
+  const [currentUser, setCurrentUser] = useState(null);
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState(null);
+  const [pendingApiKeyAfterAuth, setPendingApiKeyAfterAuth] = useState(false);
+  const [showApiKeyForm, setShowApiKeyForm] = useState(false);
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [apiKeySaving, setApiKeySaving] = useState(false);
+  const [apiKeyStatus, setApiKeyStatus] = useState(null);
+  const [apiKeyError, setApiKeyError] = useState(null);
+
   const abortControllerRef = useRef(null);
   const analysisAbortRef = useRef(null);
+  const userMenuRef = useRef(null);
+  const skipNextAuthFetchRef = useRef(false);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -408,6 +634,64 @@ function App() {
       // Ignore storage access errors.
     }
   }, [theme]);
+
+  useEffect(() => {
+    if (!authToken) {
+      setCurrentUser(null);
+      return undefined;
+    }
+
+    if (skipNextAuthFetchRef.current) {
+      skipNextAuthFetchRef.current = false;
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    fetchCurrentUser({ token: authToken, signal: controller.signal })
+      .then((user) => {
+        if (!controller.signal.aborted) {
+          setCurrentUser(user);
+        }
+      })
+      .catch((err) => {
+        if (err && err.name === 'AbortError') {
+          return;
+        }
+        if (err && err.status === 401) {
+          setAuthToken('');
+          setCurrentUser(null);
+          try {
+            window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+          } catch (storageErr) {
+            // Ignore storage access errors.
+          }
+        }
+      });
+
+    return () => controller.abort();
+  }, [authToken]);
+
+  useEffect(() => {
+    if (!userMenuOpen) {
+      return undefined;
+    }
+    function handleOutsideClick(event) {
+      if (userMenuRef.current && !userMenuRef.current.contains(event.target)) {
+        setUserMenuOpen(false);
+      }
+    }
+    function handleKeyDown(event) {
+      if (event.key === 'Escape') {
+        setUserMenuOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleOutsideClick);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [userMenuOpen]);
 
   useEffect(() => {
     return () => {
@@ -514,10 +798,39 @@ function App() {
     }
   }
 
-  async function loadArticleAnalysis(article, { force = false } = {}) {
+  async function loadArticleAnalysis(
+    article,
+    { force = false, userOverride = null, tokenOverride = null } = {}
+  ) {
     if (!article || article.id == null) {
       return;
     }
+
+    const effectiveUser = userOverride || currentUser;
+    const effectiveToken = tokenOverride || authToken;
+
+    if (!effectiveToken || !effectiveUser) {
+      if (analysisAbortRef.current) {
+        analysisAbortRef.current.abort();
+      }
+      setAnalysisLoading(false);
+      setAnalysisError(
+        'Log in and add your Google API key in your profile menu to generate AI analysis.'
+      );
+      return;
+    }
+
+    if (!effectiveUser.has_google_api_key) {
+      if (analysisAbortRef.current) {
+        analysisAbortRef.current.abort();
+      }
+      setAnalysisLoading(false);
+      setAnalysisError(
+        'No Google API key set on your account. Add your Google API key in your profile menu to generate AI analysis.'
+      );
+      return;
+    }
+
     if (!force && analysisById[article.id]) {
       setAnalysisError(null);
       setAnalysisLoading(false);
@@ -537,6 +850,7 @@ function App() {
       const result = await analyzeArticle({
         articleId: article.id,
         force,
+        token: effectiveToken,
         signal: controller.signal,
       });
       if (controller.signal.aborted) {
@@ -573,6 +887,132 @@ function App() {
 
   function handleToggleTheme() {
     setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
+  }
+
+  function handleAuthSuccess(authData) {
+    const token = authData && authData.access_token ? authData.access_token : '';
+    const user = authData && authData.user ? authData.user : null;
+    skipNextAuthFetchRef.current = Boolean(token && user);
+    setAuthToken(token);
+    setCurrentUser(user);
+    setAnalysisById({});
+    try {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    } catch (err) {
+      // Ignore storage errors.
+    }
+    setAuthModalMode(null);
+
+    if (pendingApiKeyAfterAuth) {
+      setPendingApiKeyAfterAuth(false);
+      setUserMenuOpen(true);
+      setShowApiKeyForm(true);
+      setApiKeyError(null);
+      setApiKeyStatus(null);
+    } else if (selectedArticle && user && user.has_google_api_key) {
+      loadArticleAnalysis(selectedArticle, {
+        userOverride: user,
+        tokenOverride: token,
+      });
+    } else if (selectedArticle && user && !user.has_google_api_key) {
+      setAnalysisError(
+        'No Google API key set on your account. Add your Google API key in your profile menu to generate AI analysis.'
+      );
+    }
+  }
+
+  function handleLogout() {
+    if (analysisAbortRef.current) {
+      analysisAbortRef.current.abort();
+    }
+    setAuthToken('');
+    setCurrentUser(null);
+    setSelectedArticle(null);
+    setAnalysisById({});
+    setAnalysisLoading(false);
+    setAnalysisError(null);
+    setShowApiKeyForm(false);
+    setApiKeyInput('');
+    setApiKeyStatus(null);
+    setApiKeyError(null);
+    setPendingApiKeyAfterAuth(false);
+    setUserMenuOpen(false);
+    try {
+      window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+    } catch (err) {
+      // Ignore storage errors.
+    }
+  }
+
+  function handleOpenApiKeyFlow() {
+    setApiKeyError(null);
+    setApiKeyStatus(null);
+    if (!currentUser) {
+      setUserMenuOpen(false);
+      setPendingApiKeyAfterAuth(true);
+      setAuthModalMode('login');
+      return;
+    }
+    setUserMenuOpen(true);
+    setShowApiKeyForm(true);
+  }
+
+  async function handleSaveApiKey(event) {
+    event.preventDefault();
+    const cleaned = apiKeyInput.trim();
+    if (cleaned.length < 10) {
+      setApiKeyError('Please enter a valid Google API key.');
+      return;
+    }
+    setApiKeySaving(true);
+    setApiKeyError(null);
+    setApiKeyStatus(null);
+    try {
+      const updatedUser = await saveGoogleApiKey({
+        token: authToken,
+        googleApiKey: cleaned,
+      });
+      setCurrentUser(updatedUser);
+      setApiKeyInput('');
+      setShowApiKeyForm(false);
+      setApiKeyStatus('Google API key saved.');
+      if (selectedArticle && updatedUser && updatedUser.has_google_api_key) {
+        loadArticleAnalysis(selectedArticle, {
+          userOverride: updatedUser,
+          tokenOverride: authToken,
+        });
+      }
+    } catch (err) {
+      setApiKeyError(err && err.message ? err.message : 'Failed to save API key.');
+    } finally {
+      setApiKeySaving(false);
+    }
+  }
+
+  async function handleRemoveApiKey() {
+    setApiKeySaving(true);
+    setApiKeyError(null);
+    setApiKeyStatus(null);
+    try {
+      const updatedUser = await deleteGoogleApiKey({ token: authToken });
+      if (analysisAbortRef.current) {
+        analysisAbortRef.current.abort();
+      }
+      setCurrentUser(updatedUser);
+      setAnalysisById({});
+      setAnalysisLoading(false);
+      setShowApiKeyForm(false);
+      setApiKeyStatus('Google API key removed.');
+      if (selectedArticle) {
+        setAnalysisError(
+          'No Google API key set on your account. Add your Google API key in your profile menu to generate AI analysis.'
+        );
+      }
+    } catch (err) {
+      setApiKeyError(err && err.message ? err.message : 'Failed to remove API key.');
+    } finally {
+      setApiKeySaving(false);
+    }
   }
 
   function handleSubmit(event) {
@@ -616,6 +1056,10 @@ function App() {
   const startItem = articles.length > 0 ? skip + 1 : 0;
   const endItem = skip + articles.length;
   const isSplitOpen = Boolean(selectedArticle && articles.length > 0);
+  const userInitial =
+    currentUser && (currentUser.name || currentUser.email)
+      ? (currentUser.name || currentUser.email).trim().charAt(0).toUpperCase()
+      : '';
 
   return (
     <div className="App" data-theme={theme}>
@@ -646,20 +1090,199 @@ function App() {
             </button>
           </form>
 
-          <button
-            type="button"
-            className="theme-toggle"
-            onClick={handleToggleTheme}
-            aria-label={
-              theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'
-            }
-            aria-pressed={theme === 'dark'}
-          >
-            <span className="theme-toggle-icon" aria-hidden="true">
-              {theme === 'light' ? '🌙' : '☀️'}
-            </span>
-            <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
-          </button>
+          <div className="topbar-actions">
+            <button
+              type="button"
+              className="theme-toggle"
+              onClick={handleToggleTheme}
+              aria-label={
+                theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'
+              }
+              aria-pressed={theme === 'dark'}
+            >
+              <span className="theme-toggle-icon" aria-hidden="true">
+                {theme === 'light' ? '🌙' : '☀️'}
+              </span>
+              <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
+            </button>
+
+            <div className="user-menu-wrap" ref={userMenuRef}>
+              <button
+                type="button"
+                className={`user-icon-button ${currentUser ? 'is-signed-in' : ''}`}
+                aria-label="Account menu"
+                aria-expanded={userMenuOpen}
+                aria-haspopup="true"
+                onClick={() => {
+                  setUserMenuOpen((prev) => !prev);
+                  setApiKeyError(null);
+                  setApiKeyStatus(null);
+                }}
+              >
+                {currentUser ? (
+                  <span className="user-avatar-initial">{userInitial}</span>
+                ) : (
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.9"
+                    className="user-icon-svg"
+                    aria-hidden="true"
+                  >
+                    <circle cx="12" cy="8" r="4" />
+                    <path d="M4 20c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5" />
+                  </svg>
+                )}
+                {currentUser && currentUser.has_google_api_key && (
+                  <span className="user-key-dot" title="Google API key configured" />
+                )}
+              </button>
+
+              {userMenuOpen && (
+                <div className="user-dropdown" role="menu" aria-label="User account">
+                  {!currentUser ? (
+                    <>
+                      <div className="user-dropdown-header">
+                        <strong>Your Account</strong>
+                        <span>Sign in to save and use your Google API key.</span>
+                      </div>
+                      <div className="user-dropdown-actions">
+                        <button
+                          type="button"
+                          className="menu-action-button is-primary"
+                          onClick={() => {
+                            setUserMenuOpen(false);
+                            setPendingApiKeyAfterAuth(false);
+                            setAuthModalMode('login');
+                          }}
+                        >
+                          Log in
+                        </button>
+                        <button
+                          type="button"
+                          className="menu-action-button"
+                          onClick={() => {
+                            setUserMenuOpen(false);
+                            setPendingApiKeyAfterAuth(false);
+                            setAuthModalMode('signup');
+                          }}
+                        >
+                          Create account
+                        </button>
+                        <button
+                          type="button"
+                          className="menu-action-link"
+                          onClick={handleOpenApiKeyFlow}
+                        >
+                          Add Google API Key
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="user-dropdown-header">
+                        <strong>{currentUser.name}</strong>
+                        <span>{currentUser.email}</span>
+                        <div className="api-key-badge-row">
+                          <span
+                            className={`api-key-badge ${
+                              currentUser.has_google_api_key ? 'is-set' : ''
+                            }`}
+                          >
+                            {currentUser.has_google_api_key
+                              ? `Google API Key (${currentUser.google_api_key_hint})`
+                              : 'No Google API key added'}
+                          </span>
+                        </div>
+                      </div>
+
+                      {apiKeyStatus && (
+                        <div className="menu-feedback is-success">{apiKeyStatus}</div>
+                      )}
+                      {apiKeyError && (
+                        <div className="menu-feedback is-error" role="alert">
+                          {apiKeyError}
+                        </div>
+                      )}
+
+                      {showApiKeyForm ? (
+                        <form className="api-key-form" onSubmit={handleSaveApiKey}>
+                          <label htmlFor="google-api-key-input">
+                            Google API Key
+                          </label>
+                          <input
+                            id="google-api-key-input"
+                            type="password"
+                            placeholder="AIza..."
+                            value={apiKeyInput}
+                            onChange={(event) => setApiKeyInput(event.target.value)}
+                          />
+                          <div className="api-key-form-buttons">
+                            <button
+                              type="submit"
+                              className="menu-action-button is-primary"
+                              disabled={apiKeySaving}
+                            >
+                              {apiKeySaving ? 'Saving...' : 'Save key'}
+                            </button>
+                            <button
+                              type="button"
+                              className="menu-action-button"
+                              onClick={() => {
+                                setShowApiKeyForm(false);
+                                setApiKeyError(null);
+                              }}
+                              disabled={apiKeySaving}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </form>
+                      ) : (
+                        <div className="user-dropdown-actions">
+                          <button
+                            type="button"
+                            className="menu-action-button is-primary"
+                            onClick={() => {
+                              setShowApiKeyForm(true);
+                              setApiKeyError(null);
+                              setApiKeyStatus(null);
+                            }}
+                          >
+                            {currentUser.has_google_api_key
+                              ? 'Update Google API Key'
+                              : 'Add Google API Key'}
+                          </button>
+
+                          {currentUser.has_google_api_key && (
+                            <button
+                              type="button"
+                              className="menu-action-button"
+                              onClick={handleRemoveApiKey}
+                              disabled={apiKeySaving}
+                            >
+                              Remove Google API Key
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="user-dropdown-footer">
+                        <button
+                          type="button"
+                          className="menu-action-button is-logout"
+                          onClick={handleLogout}
+                        >
+                          Log out
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
 
         <nav className="topic-ribbon" aria-label="Trending topics">
@@ -789,11 +1412,24 @@ function App() {
                 onClose={handleClosePanel}
                 onRetry={() => loadArticleAnalysis(selectedArticle)}
                 onReanalyze={() => loadArticleAnalysis(selectedArticle, { force: true })}
+                onOpenApiKeySetup={handleOpenApiKeyFlow}
               />
             )}
           </div>
         )}
       </main>
+
+      {authModalMode && (
+        <AuthModal
+          initialMode={authModalMode}
+          pendingApiKeyAfterAuth={pendingApiKeyAfterAuth}
+          onClose={() => {
+            setAuthModalMode(null);
+            setPendingApiKeyAfterAuth(false);
+          }}
+          onSuccess={handleAuthSuccess}
+        />
+      )}
     </div>
   );
 }
