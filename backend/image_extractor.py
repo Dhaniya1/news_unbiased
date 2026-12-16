@@ -1,0 +1,681 @@
+import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import html
+from html.parser import HTMLParser
+import ipaddress
+import json
+import logging
+import re
+import socket
+import time
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
+from urllib.parse import urljoin, urlparse
+
+logger = logging.getLogger(__name__)
+
+_REQUEST_TIMEOUT_SECONDS = 3.0
+_GNEWS_RESOLVE_TIMEOUT_SECONDS = 5.0
+_BATCH_TIMEOUT_SECONDS = 8.0
+_MAX_HTML_BYTES = 262_144
+_MAX_GNEWS_HTML_BYTES = 1_048_576
+_MAX_REDIRECTS = 5
+_NEGATIVE_CACHE_TTL_SECONDS = 900.0
+_NEGATIVE_CACHE_MAX_SIZE = 1000
+
+_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+_METADATA_PRIORITY = ("og:image", "twitter:image", "twitter:image:src")
+_GNEWS_ATTR_ID_RE = re.compile(r'data-n-a-id=["\']([^"\']+)["\']')
+_GNEWS_ATTR_TS_RE = re.compile(r'data-n-a-ts=["\']([^"\']+)["\']')
+_GNEWS_ATTR_SG_RE = re.compile(r'data-n-a-sg=["\']([^"\']+)["\']')
+
+# Bounded cache of URLs that recently yielded no metadata image to avoid hammering
+# unreachable or image-less pages on repeated pagination/searches.
+_negative_cache: dict[str, float] = {}
+_resolved_url_cache: dict[str, str] = {}
+
+
+class _MetadataImageParser(HTMLParser):
+    """HTML parser extracting OG/Twitter meta tags, JSON-LD scripts, and itemprop=image."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.meta_images: dict[str, str] = {}
+        self.jsonld_blocks: list[str] = []
+        self.itemprop_images: list[str] = []
+        self._in_jsonld = False
+        self._jsonld_chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_lower = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs if k}
+
+        if tag_lower == "script":
+            script_type = attr_map.get("type", "").lower()
+            if "ld+json" in script_type:
+                self._in_jsonld = True
+                self._jsonld_chunks = []
+            return
+
+        if tag_lower == "meta":
+            key = (attr_map.get("property") or attr_map.get("name") or "").strip().lower()
+            if key in _METADATA_PRIORITY and key not in self.meta_images:
+                content = attr_map.get("content", "").strip()
+                if content:
+                    self.meta_images[key] = content
+
+        itemprop_tokens = attr_map.get("itemprop", "").lower().split()
+        if "image" in itemprop_tokens:
+            candidate = (
+                attr_map.get("content")
+                or attr_map.get("src")
+                or attr_map.get("data-src")
+                or attr_map.get("href")
+                or ""
+            ).strip()
+            if candidate:
+                self.itemprop_images.append(candidate)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script" and self._in_jsonld:
+            self._in_jsonld = False
+            block = "".join(self._jsonld_chunks).strip()
+            if block:
+                self.jsonld_blocks.append(block)
+            self._jsonld_chunks = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_jsonld and data:
+            self._jsonld_chunks.append(data)
+
+    def error(self, message: str) -> None:
+        # Ignore malformed HTML errors cleanly.
+        return
+
+
+def _is_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True only for globally routable, non-private IP addresses."""
+    return bool(
+        ip_obj.is_global
+        and not (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        )
+    )
+
+
+def _is_disallowed_hostname(hostname: str) -> bool:
+    lowered = hostname.rstrip(".").lower()
+    return lowered in ("localhost", "localhost.localdomain") or lowered.endswith(
+        (".local", ".internal", ".localhost")
+    )
+
+
+def is_valid_public_image_url(url: str | None) -> bool:
+    """Validate that an extracted image URL is HTTP/HTTPS and not a local/private address."""
+    if not isinstance(url, str):
+        logger.warning("Rejected image URL: not a string (%r)", type(url).__name__)
+        return False
+    cleaned = html.unescape(url.strip())
+    if not cleaned:
+        logger.warning("Rejected image URL: empty string")
+        return False
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        logger.warning(
+            "Rejected image URL %r: unsupported scheme=%r or missing host",
+            cleaned,
+            parsed.scheme,
+        )
+        return False
+
+    hostname = parsed.hostname
+    if not hostname or _is_disallowed_hostname(hostname):
+        logger.warning("Rejected image URL %r: disallowed hostname %r", cleaned, hostname)
+        return False
+
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+        if not _is_public_ip(ip_obj):
+            logger.warning("Rejected image URL %r: non-public IP %s", cleaned, ip_obj)
+            return False
+        return True
+    except ValueError:
+        return True
+
+
+def is_safe_fetch_url(url: str | None) -> bool:
+    """Validate that a webpage URL is safe to fetch from the server (SSRF protection)."""
+    if not is_valid_public_image_url(url):
+        return False
+
+    parsed = urlparse(url.strip())
+    hostname = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+        return _is_public_ip(ip_obj)
+    except ValueError:
+        pass
+
+    try:
+        addr_info = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        logger.warning("Fetch URL DNS resolution failed for %r: %s", hostname, exc)
+        return False
+
+    if not addr_info:
+        logger.warning("Fetch URL DNS returned no addresses for %r", hostname)
+        return False
+
+    for entry in addr_info:
+        sockaddr = entry[4]
+        if not sockaddr:
+            return False
+        resolved_ip_str = sockaddr[0].split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(resolved_ip_str)
+        except ValueError:
+            return False
+        if not _is_public_ip(resolved_ip):
+            logger.warning(
+                "Blocked fetch URL %r: DNS resolved to non-public IP %s",
+                url,
+                resolved_ip,
+            )
+            return False
+
+    return True
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate every redirect hop against SSRF rules before following."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        logger.info("Redirect hop (%s) %s -> %s", code, req.full_url, newurl)
+        if not is_safe_fetch_url(newurl):
+            logger.warning("Blocked unsafe redirect target: %s", newurl)
+            raise urllib.error.URLError(f"Blocked unsafe redirect target: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _resolve_and_validate_image_url(raw_value: str, base_url: str) -> str | None:
+    """Resolve a relative/protocol-relative image URL and validate SSRF/scheme rules."""
+    candidate = html.unescape(raw_value.strip())
+    if not candidate:
+        return None
+    if candidate.startswith("//"):
+        scheme = urlparse(base_url).scheme or "https"
+        candidate = f"{scheme}:{candidate}"
+    resolved = urljoin(base_url, candidate)
+    if is_valid_public_image_url(resolved):
+        return resolved
+    return None
+
+
+def _collect_jsonld_image_values(value: Any) -> list[str]:
+    """Normalize JSON-LD image values (str, ImageObject dict, or list) into URLs."""
+    urls: list[str] = []
+    if isinstance(value, str):
+        if value.strip():
+            urls.append(value.strip())
+    elif isinstance(value, dict):
+        for field in ("url", "contentUrl", "@id"):
+            field_val = value.get(field)
+            if isinstance(field_val, str) and field_val.strip():
+                urls.append(field_val.strip())
+                break
+    elif isinstance(value, list):
+        for item in value:
+            urls.extend(_collect_jsonld_image_values(item))
+    return urls
+
+
+def _extract_jsonld_image_candidates(blocks: list[str]) -> list[str]:
+    """Extract candidate image URLs from JSON-LD script blocks."""
+    candidates: list[str] = []
+    skip_nested_keys = {"author", "publisher", "creator", "provider"}
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key in ("image", "thumbnailUrl"):
+                if key in node:
+                    candidates.extend(_collect_jsonld_image_values(node[key]))
+            for key, val in node.items():
+                if key in ("image", "thumbnailUrl") or key.lower() in skip_nested_keys:
+                    continue
+                walk(val)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    for raw_block in blocks:
+        try:
+            parsed = json.loads(raw_block)
+        except Exception:
+            continue
+        walk(parsed)
+
+    return candidates
+
+
+def extract_metadata_image_from_html(html_text: str, base_url: str) -> str | None:
+    """Parse HTML and return the highest-priority valid image metadata URL."""
+    if not html_text:
+        logger.info("Metadata parse skipped: empty HTML for %s", base_url)
+        return None
+
+    parser = _MetadataImageParser()
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception as exc:
+        # Attempt to use any metadata tags parsed before a parser error.
+        logger.warning("HTMLParser warning for %s: %s", base_url, exc)
+
+    jsonld_candidates = _extract_jsonld_image_candidates(parser.jsonld_blocks)
+
+    logger.info(
+        "Parsed metadata for %s: meta_keys=%s jsonld_candidates=%d itemprop_candidates=%d",
+        base_url,
+        list(parser.meta_images.keys()),
+        len(jsonld_candidates),
+        len(parser.itemprop_images),
+    )
+
+    for key in _METADATA_PRIORITY:
+        raw_value = parser.meta_images.get(key)
+        if not raw_value:
+            continue
+        resolved = _resolve_and_validate_image_url(raw_value, base_url)
+        if resolved:
+            logger.info("Selected %s=%s for %s", key, resolved, base_url)
+            return resolved
+        logger.warning(
+            "Rejected candidate metadata %s=%r for %s",
+            key,
+            raw_value,
+            base_url,
+        )
+
+    for raw_value in jsonld_candidates:
+        resolved = _resolve_and_validate_image_url(raw_value, base_url)
+        if resolved:
+            logger.info("Selected jsonld image=%s for %s", resolved, base_url)
+            return resolved
+        logger.warning("Rejected candidate jsonld image=%r for %s", raw_value, base_url)
+
+    for raw_value in parser.itemprop_images:
+        resolved = _resolve_and_validate_image_url(raw_value, base_url)
+        if resolved:
+            logger.info("Selected itemprop=image=%s for %s", resolved, base_url)
+            return resolved
+        logger.warning("Rejected candidate itemprop=image=%r for %s", raw_value, base_url)
+
+    logger.info("No og:image / twitter:image / json-ld / itemprop image found in HTML for %s", base_url)
+    return None
+
+
+def _is_negatively_cached(url: str) -> bool:
+    expires_at = _negative_cache.get(url)
+    if expires_at is None:
+        return False
+    if time.monotonic() >= expires_at:
+        _negative_cache.pop(url, None)
+        return False
+    return True
+
+
+def _mark_negative_cache(url: str) -> None:
+    if len(_negative_cache) >= _NEGATIVE_CACHE_MAX_SIZE:
+        # Evict oldest insertion
+        oldest_key = next(iter(_negative_cache), None)
+        if oldest_key is not None:
+            _negative_cache.pop(oldest_key, None)
+    _negative_cache[url] = time.monotonic() + _NEGATIVE_CACHE_TTL_SECONDS
+
+
+def is_google_news_article_url(url: str | None) -> bool:
+    """Return True if the URL is a Google News article wrapper link."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    parsed = urlparse(url.strip())
+    hostname = (parsed.hostname or "").lower()
+    return (
+        parsed.scheme in ("http", "https")
+        and hostname == "news.google.com"
+        and (
+            parsed.path.startswith("/rss/articles/")
+            or parsed.path.startswith("/articles/")
+        )
+    )
+
+
+def _decode_legacy_google_news_url(article_url: str) -> str | None:
+    """Attempt fast base64 decoding for legacy (pre-AU_yqL) Google News article links."""
+    token = urlparse(article_url).path.rstrip("/").split("/")[-1]
+    if not token:
+        return None
+    padded = token + "=" * (-len(token) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(padded)
+    except Exception:
+        return None
+
+    if b"AU_yqL" in decoded:
+        return None
+
+    http_idx = decoded.find(b"http")
+    if http_idx == -1:
+        return None
+
+    url_bytes = bytearray()
+    for byte in decoded[http_idx:]:
+        if byte < 0x20 or byte >= 0x7F:
+            break
+        url_bytes.append(byte)
+
+    candidate = url_bytes.decode("utf-8", errors="ignore").strip()
+    if candidate and not is_google_news_article_url(candidate) and is_safe_fetch_url(candidate):
+        return candidate
+    return None
+
+
+def resolve_google_news_url(
+    article_url: str, timeout: float = _GNEWS_RESOLVE_TIMEOUT_SECONDS
+) -> str | None:
+    """Resolve a Google News RSS wrapper link to the original publisher URL."""
+    cached = _resolved_url_cache.get(article_url)
+    if cached:
+        return cached
+
+    legacy_url = _decode_legacy_google_news_url(article_url)
+    if legacy_url:
+        logger.info("Resolved legacy Google News URL %s -> %s", article_url, legacy_url)
+        _resolved_url_cache[article_url] = legacy_url
+        return legacy_url
+
+    if not is_safe_fetch_url(article_url):
+        logger.warning("Blocked unsafe Google News URL: %s", article_url)
+        return None
+
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    opener.max_redirections = _MAX_REDIRECTS
+    page_req = urllib.request.Request(
+        article_url,
+        headers={
+            "User-Agent": _USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+        },
+        method="GET",
+    )
+
+    try:
+        with opener.open(page_req, timeout=timeout) as resp:
+            final_url = resp.geturl() or article_url
+            if (
+                final_url
+                and not is_google_news_article_url(final_url)
+                and (urlparse(final_url).hostname or "").lower() != "news.google.com"
+            ):
+                if is_safe_fetch_url(final_url):
+                    logger.info(
+                        "Google News URL redirected directly %s -> %s",
+                        article_url,
+                        final_url,
+                    )
+                    return final_url
+                return None
+
+            raw_bytes = resp.read(_MAX_GNEWS_HTML_BYTES)
+            html_text = raw_bytes.decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        logger.warning(
+            "Google News article page fetch failed status=%s reason=%r url=%s",
+            exc.code,
+            exc.reason,
+            article_url,
+        )
+        return None
+    except Exception as exc:
+        logger.warning("Google News article page fetch failed url=%r: %s", article_url, exc)
+        return None
+
+    id_match = _GNEWS_ATTR_ID_RE.search(html_text)
+    ts_match = _GNEWS_ATTR_TS_RE.search(html_text)
+    sg_match = _GNEWS_ATTR_SG_RE.search(html_text)
+
+    if not (ts_match and sg_match):
+        logger.warning(
+            "Missing data-n-a-ts/sg attributes in Google News HTML for %s (bytes=%d)",
+            article_url,
+            len(html_text),
+        )
+        return None
+
+    n_id = (
+        id_match.group(1)
+        if id_match
+        else urlparse(article_url).path.rstrip("/").split("/")[-1]
+    )
+    n_ts = ts_match.group(1)
+    n_sg = sg_match.group(1)
+
+    batchexecute_url = "https://news.google.com/_/DotsSplashUi/data/batchexecute"
+    if not is_safe_fetch_url(batchexecute_url):
+        return None
+
+    inner_req = json.dumps(
+        [
+            "garturlreq",
+            [
+                ["X", "X", ["X", "X"], None, None, 1, 1, "US:en", None, 1, None, None, None, None, None, 0, 1],
+                "X",
+                "X",
+                1,
+                [1, 1, 1],
+                1,
+                1,
+                None,
+                0,
+                0,
+                None,
+                0,
+            ],
+            n_id,
+            int(n_ts) if n_ts.isdigit() else n_ts,
+            n_sg,
+        ],
+        separators=(",", ":"),
+    )
+    form_body = urllib.parse.urlencode(
+        {"f.req": json.dumps([[["Fbv4je", inner_req]]])}
+    ).encode("utf-8")
+
+    rpc_req = urllib.request.Request(
+        batchexecute_url,
+        data=form_body,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+            "User-Agent": _USER_AGENT,
+        },
+        method="POST",
+    )
+
+    try:
+        with opener.open(rpc_req, timeout=timeout) as rpc_resp:
+            rpc_text = rpc_resp.read(65536).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        logger.warning(
+            "Google News batchexecute failed status=%s reason=%r url=%s",
+            exc.code,
+            exc.reason,
+            article_url,
+        )
+        return None
+    except Exception as exc:
+        logger.warning("Google News batchexecute failed url=%r: %s", article_url, exc)
+        return None
+
+    for line in rpc_text.splitlines():
+        if "garturlres" not in line:
+            continue
+        try:
+            outer = json.loads(line)
+            inner = json.loads(outer[0][2])
+            resolved_url = inner[1] if len(inner) > 1 else None
+        except Exception as exc:
+            logger.warning("Failed to parse batchexecute response for %s: %s", article_url, exc)
+            return None
+
+        if isinstance(resolved_url, str) and is_safe_fetch_url(resolved_url):
+            logger.info("Resolved Google News URL %s -> %s", article_url, resolved_url)
+            if len(_resolved_url_cache) >= _NEGATIVE_CACHE_MAX_SIZE:
+                oldest = next(iter(_resolved_url_cache), None)
+                if oldest is not None:
+                    _resolved_url_cache.pop(oldest, None)
+            _resolved_url_cache[article_url] = resolved_url
+            return resolved_url
+
+        logger.warning(
+            "Rejected resolved publisher URL %r for %s", resolved_url, article_url
+        )
+        return None
+
+    logger.warning("No garturlres found in batchexecute response for %s", article_url)
+    return None
+
+
+def fetch_opengraph_image(
+    article_url: str, timeout: float = _REQUEST_TIMEOUT_SECONDS
+) -> str | None:
+    """Fetch an article webpage safely and extract og:image / twitter:image metadata."""
+    if not article_url:
+        return None
+    if _is_negatively_cached(article_url):
+        logger.info("Skipping OG fetch (negatively cached): %s", article_url)
+        return None
+
+    target_url = article_url
+    if is_google_news_article_url(article_url):
+        target_url = resolve_google_news_url(
+            article_url, timeout=max(timeout, _GNEWS_RESOLVE_TIMEOUT_SECONDS)
+        )
+        if not target_url:
+            _mark_negative_cache(article_url)
+            return None
+
+    if not is_safe_fetch_url(target_url):
+        logger.warning("Blocked unsafe OG fetch URL: %s", target_url)
+        _mark_negative_cache(article_url)
+        return None
+
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    opener.max_redirections = _MAX_REDIRECTS
+    request = urllib.request.Request(
+        target_url,
+        headers={
+            "User-Agent": _USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+        },
+        method="GET",
+    )
+
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            status_code = getattr(response, "status", None)
+            final_url = response.geturl() or target_url
+            content_type = (response.headers.get("Content-Type") or "").lower()
+            logger.info(
+                "OG fetch HTTP response: status=%s content_type=%r final_url=%s (original=%s)",
+                status_code,
+                content_type,
+                final_url,
+                article_url,
+            )
+            if not is_safe_fetch_url(final_url):
+                logger.warning("Blocked unsafe final URL after redirects: %s", final_url)
+                _mark_negative_cache(article_url)
+                return None
+
+            if content_type and not (
+                "text/html" in content_type or "application/xhtml+xml" in content_type
+            ):
+                logger.warning(
+                    "Skipping non-HTML response (%r) for %s", content_type, final_url
+                )
+                _mark_negative_cache(article_url)
+                return None
+
+            raw_bytes = response.read(_MAX_HTML_BYTES)
+            charset = "utf-8"
+            if hasattr(response.headers, "get_content_charset"):
+                charset = response.headers.get_content_charset() or "utf-8"
+            html_text = raw_bytes.decode(charset, errors="replace")
+            logger.info("Read %d bytes of HTML from %s", len(raw_bytes), final_url)
+    except urllib.error.HTTPError as exc:
+        logger.warning(
+            "OG fetch HTTPError status=%s reason=%r for url=%s",
+            exc.code,
+            exc.reason,
+            target_url,
+        )
+        _mark_negative_cache(article_url)
+        return None
+    except Exception as exc:
+        logger.warning("OG fetch failed for url=%r: %s", target_url, exc)
+        _mark_negative_cache(article_url)
+        return None
+
+    image_url = extract_metadata_image_from_html(html_text, final_url)
+    if not image_url:
+        _mark_negative_cache(article_url)
+    return image_url
+
+
+def fetch_opengraph_images_batch(
+    url_by_id: dict[int, str],
+    max_workers: int = 3,
+    per_request_timeout: float = _REQUEST_TIMEOUT_SECONDS,
+    batch_timeout: float = _BATCH_TIMEOUT_SECONDS,
+) -> dict[int, str]:
+    """Fetch Open Graph images concurrently within a strict total time budget."""
+    if not url_by_id:
+        return {}
+
+    results: dict[int, str] = {}
+    executor = ThreadPoolExecutor(max_workers=min(max_workers, len(url_by_id)))
+    future_to_id = {
+        executor.submit(fetch_opengraph_image, url, per_request_timeout): article_id
+        for article_id, url in url_by_id.items()
+    }
+
+    try:
+        for future in as_completed(future_to_id, timeout=batch_timeout):
+            article_id = future_to_id[future]
+            try:
+                image_url = future.result()
+            except Exception:
+                image_url = None
+            if image_url:
+                results[article_id] = image_url
+    except TimeoutError:
+        logger.debug("Timed out waiting for remaining OG metadata fetches")
+    finally:
+        for future in future_to_id:
+            if not future.done():
+                future.cancel()
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    return results
