@@ -1,9 +1,15 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   analyzeArticle,
+  compareArticle,
   deleteGoogleApiKey,
+  factCheckArticle,
+  fetchArticleAnalysis,
+  fetchArticleComparison,
+  fetchArticleFactCheck,
   fetchArticleImages,
   fetchCurrentUser,
+  fetchHomepageFeed,
   loginUser,
   saveGoogleApiKey,
   searchArticles,
@@ -23,7 +29,45 @@ const SUGGESTED_TOPICS = [
   'World Politics',
   'Artificial Intelligence',
 ];
-const IMAGE_POLL_DELAYS_MS = [2000, 4500, 7500, 11000];
+const IMAGE_POLL_DELAYS_MS = [2000, 4500, 7500, 11500, 16000];
+const ANALYSIS_POLL_INTERVAL_MS = 1000;
+const MAX_ANALYSIS_POLL_ATTEMPTS = 35;
+
+function getArticleKey(article) {
+  if (!article) {
+    return '';
+  }
+  if (typeof article.link === 'string' && article.link.trim()) {
+    return article.link.trim();
+  }
+  return article.id != null ? String(article.id) : '';
+}
+
+function waitWithAbort(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      reject(err);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      reject(err);
+    }
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
 
 function getInitialTheme() {
   try {
@@ -63,7 +107,10 @@ function formatPublishedDate(published) {
   }
 }
 
-function extractArticleSource(title, link) {
+function extractArticleSource(title, link, explicitSource = null) {
+  if (typeof explicitSource === 'string' && explicitSource.trim()) {
+    return explicitSource.trim();
+  }
   if (typeof title === 'string') {
     const separatorIndex = title.lastIndexOf(' - ');
     if (separatorIndex > 0) {
@@ -313,18 +360,18 @@ function AuthModal({
   );
 }
 
-function ArticleCard({ article, isSelected, searchRevision, onSelect }) {
+function ArticleCard({ article, isSelected, searchRevision, eagerLoad = true, onSelect }) {
   const [imgFailed, setImgFailed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
   const imgRef = useRef(null);
-  const source = extractArticleSource(article.title, article.link);
+  const source = extractArticleSource(article.title, article.link, article.source);
   const imageUrl = extractArticleImage(article);
   const showImage = Boolean(imageUrl && !imgFailed);
 
   useLayoutEffect(() => {
     setImgFailed(false);
     const imgEl = imgRef.current;
-    if (imageUrl && imgEl && imgEl.complete) {
+    if (eagerLoad && imageUrl && imgEl && imgEl.complete) {
       if (imgEl.naturalWidth > 0) {
         setImgLoaded(true);
       } else {
@@ -334,7 +381,7 @@ function ArticleCard({ article, isSelected, searchRevision, onSelect }) {
       return;
     }
     setImgLoaded(false);
-  }, [imageUrl, searchRevision]);
+  }, [eagerLoad, imageUrl, searchRevision]);
 
   return (
     <li className="article-grid-item">
@@ -354,7 +401,7 @@ function ArticleCard({ article, isSelected, searchRevision, onSelect }) {
                 className={`article-image ${imgLoaded ? 'is-loaded' : 'is-loading'}`}
                 src={imageUrl}
                 alt={article.title || 'Article image'}
-                loading="eager"
+                loading={eagerLoad ? 'eager' : 'lazy'}
                 decoding="async"
                 referrerPolicy="no-referrer"
                 onLoad={() => setImgLoaded(true)}
@@ -392,19 +439,298 @@ function ArticleCard({ article, isSelected, searchRevision, onSelect }) {
   );
 }
 
+function getPublisherMonogram(name) {
+  const cleaned = typeof name === 'string' ? name.trim() : '';
+  if (!cleaned) {
+    return 'NP';
+  }
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return `${words[0][0]}${words[1][0]}`.toUpperCase();
+  }
+  return cleaned.slice(0, 2).toUpperCase();
+}
+
+function ComparedPublisherCard({ item }) {
+  const [logoFailed, setLogoFailed] = useState(false);
+  const validLink = isSafeHttpUrl(item && item.link);
+  const itemImgUrl = item && item.img_url;
+  const hasImg = Boolean(item && isSafeHttpUrl(itemImgUrl) && !logoFailed);
+  const publisherName = (item && item.source) || 'Publisher';
+
+  useEffect(() => {
+    setLogoFailed(false);
+  }, [itemImgUrl]);
+
+  return (
+    <article className="comparison-card">
+      <div className="comparison-card-header">
+        <div className="comparison-publisher-badge">
+          {hasImg ? (
+            <img
+              className="comparison-publisher-thumb"
+              src={item.img_url}
+              alt=""
+              loading="lazy"
+              referrerPolicy="no-referrer"
+              onError={() => setLogoFailed(true)}
+            />
+          ) : (
+            <span className="comparison-publisher-monogram" aria-hidden="true">
+              {getPublisherMonogram(publisherName)}
+            </span>
+          )}
+          <span className="comparison-publisher-name">{publisherName}</span>
+        </div>
+        {item && item.published && (
+          <time className="comparison-card-date" dateTime={item.published}>
+            {formatPublishedDate(item.published)}
+          </time>
+        )}
+      </div>
+
+      <h4 className="comparison-card-title">{(item && item.title) || 'Untitled article'}</h4>
+
+      {item && item.summary && <p className="comparison-card-summary">{item.summary}</p>}
+      {item && item.observations && (
+        <p className="comparison-card-observations">
+          <strong>Emphasis:</strong> {item.observations}
+        </p>
+      )}
+
+      <div className="comparison-card-footer">
+        <span className="comparison-depth-tag">
+          {item && item.content_source === 'full_article' ? 'Full article' : 'RSS snippet'}
+        </span>
+        {validLink && (
+          <a
+            className="comparison-card-link"
+            href={item.link}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Read article
+          </a>
+        )}
+      </div>
+    </article>
+  );
+}
+
+const FACT_CHECK_STATUS_META = {
+  supported: {
+    label: 'Supported',
+    icon: '✓',
+    className: 'factcheck-badge-supported',
+  },
+  partially_supported: {
+    label: 'Partially Supported',
+    icon: '◐',
+    className: 'factcheck-badge-partial',
+  },
+  contradicted: {
+    label: 'Contradicted',
+    icon: '✕',
+    className: 'factcheck-badge-contradicted',
+  },
+  insufficient_evidence: {
+    label: 'Insufficient Evidence',
+    icon: '?',
+    className: 'factcheck-badge-insufficient',
+  },
+};
+
+function getFactCheckStatusMeta(statusValue) {
+  const key = typeof statusValue === 'string' ? statusValue.trim().toLowerCase() : '';
+  return FACT_CHECK_STATUS_META[key] || FACT_CHECK_STATUS_META.insufficient_evidence;
+}
+
+function getFactCheckConfidenceLabel(confidence) {
+  const key = typeof confidence === 'string' ? confidence.trim().toLowerCase() : '';
+  if (key === 'high') {
+    return 'High confidence';
+  }
+  if (key === 'medium') {
+    return 'Medium confidence';
+  }
+  return 'Low confidence';
+}
+
+function getClaimTypeLabel(claimType) {
+  const map = {
+    numerical: 'Statistic',
+    attributed_statement: 'Statement',
+    policy_decision: 'Policy',
+    scientific_economic: 'Data / Research',
+    event_fact: 'Event Fact',
+  };
+  return map[claimType] || 'Factual Claim';
+}
+
+function FactCheckEvidenceList({ items, variant }) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return null;
+  }
+  const heading =
+    variant === 'contradicting' ? 'Contradicting Evidence' : 'Supporting Evidence';
+  return (
+    <div
+      className={`factcheck-evidence-group factcheck-evidence-${variant}`}
+      aria-label={heading}
+    >
+      <h5 className="factcheck-evidence-heading">{heading}</h5>
+      <ul className="factcheck-evidence-list">
+        {items.map((ev, idx) => {
+          const validUrl = ev && isSafeHttpUrl(ev.url);
+          const publisher = (ev && ev.publisher) || 'Source';
+          return (
+            <li
+              key={(ev && `${ev.source_id || ''}-${ev.url || idx}`) || idx}
+              className="factcheck-evidence-item"
+            >
+              {ev && ev.passage && (
+                <blockquote className="factcheck-evidence-passage">
+                  &ldquo;{ev.passage}&rdquo;
+                </blockquote>
+              )}
+              <div className="factcheck-evidence-meta">
+                <span className="factcheck-evidence-publisher">{publisher}</span>
+                {ev && ev.published && (
+                  <time className="factcheck-evidence-date" dateTime={ev.published}>
+                    {formatPublishedDate(ev.published)}
+                  </time>
+                )}
+                <span className="comparison-depth-tag">
+                  {ev && ev.content_source === 'full_article' ? 'Full article' : 'RSS snippet'}
+                </span>
+                {validUrl && (
+                  <a
+                    className="comparison-card-link"
+                    href={ev.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    View source
+                  </a>
+                )}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+function FactCheckedClaimCard({ claim }) {
+  const statusMeta = getFactCheckStatusMeta(claim && claim.status);
+  const confidenceLabel = getFactCheckConfidenceLabel(claim && claim.confidence);
+  const citedUrls = new Set();
+  const collectUrl = (ev) => {
+    if (ev && typeof ev.url === 'string' && ev.url.trim()) {
+      citedUrls.add(ev.url.trim());
+    }
+  };
+  if (claim && Array.isArray(claim.supporting_evidence)) {
+    claim.supporting_evidence.forEach(collectUrl);
+  }
+  if (claim && Array.isArray(claim.contradicting_evidence)) {
+    claim.contradicting_evidence.forEach(collectUrl);
+  }
+  const extraLinks =
+    claim && Array.isArray(claim.source_links)
+      ? claim.source_links.filter((u) => isSafeHttpUrl(u) && !citedUrls.has(u.trim()))
+      : [];
+
+  return (
+    <article className="factcheck-claim-card">
+      <div className="factcheck-claim-header">
+        <span
+          className={`factcheck-status-badge ${statusMeta.className}`}
+          aria-label={`Verification status: ${statusMeta.label}`}
+        >
+          <span className="factcheck-status-icon" aria-hidden="true">
+            {statusMeta.icon}
+          </span>
+          <span>{statusMeta.label}</span>
+        </span>
+        <div className="factcheck-claim-tags">
+          {claim && claim.claim_type && (
+            <span className="factcheck-type-tag">{getClaimTypeLabel(claim.claim_type)}</span>
+          )}
+          <span className="factcheck-confidence-tag">{confidenceLabel}</span>
+        </div>
+      </div>
+
+      <p className="factcheck-claim-text">{(claim && claim.claim_text) || ''}</p>
+
+      {claim && claim.explanation && (
+        <p className="factcheck-claim-explanation">{claim.explanation}</p>
+      )}
+
+      <FactCheckEvidenceList
+        items={claim && claim.supporting_evidence}
+        variant="supporting"
+      />
+      <FactCheckEvidenceList
+        items={claim && claim.contradicting_evidence}
+        variant="contradicting"
+      />
+
+      {extraLinks.length > 0 && (
+        <div className="factcheck-extra-links">
+          {extraLinks.map((url) => (
+            <a
+              key={url}
+              className="comparison-card-link"
+              href={url}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Source link
+            </a>
+          ))}
+        </div>
+      )}
+
+      {claim && claim.limitations && (
+        <p className="factcheck-claim-limitations">
+          <strong>Note:</strong> {claim.limitations}
+        </p>
+      )}
+    </article>
+  );
+}
+
 function ArticleAnalysisPanel({
   article,
   analysis,
   loading,
+  loadingMessage,
   error,
+  comparison,
+  comparisonLoading,
+  comparisonStatusText,
+  comparisonError,
+  factCheck,
+  factCheckLoading,
+  factCheckStatusText,
+  factCheckError,
+  isSignedIn,
   onClose,
   onRetry,
   onReanalyze,
+  onCompare,
+  onRetryComparison,
+  onRecompare,
+  onFactCheck,
+  onRetryFactCheck,
+  onRecheckFactCheck,
   onOpenApiKeySetup,
 }) {
   const [imgFailed, setImgFailed] = useState(false);
 
-  const source = extractArticleSource(article.title, article.link);
+  const source = extractArticleSource(article.title, article.link, article.source);
   const imageUrl = extractArticleImage(article);
   const showImage = Boolean(imageUrl && !imgFailed);
 
@@ -423,10 +749,14 @@ function ArticleAnalysisPanel({
   }, [onClose]);
   const validLink = isSafeHttpUrl(article.link);
 
-  const leaningScore =
-    analysis && typeof analysis.bias_leaning_score === 'number'
-      ? Math.max(-100, Math.min(100, analysis.bias_leaning_score))
-      : 0;
+  const showPoliticalLeaning =
+    Boolean(analysis) &&
+    analysis.is_political !== false &&
+    Boolean(analysis.bias_leaning) &&
+    typeof analysis.bias_leaning_score === 'number';
+  const leaningScore = showPoliticalLeaning
+    ? Math.max(-100, Math.min(100, analysis.bias_leaning_score))
+    : 0;
   const leaningPercent = ((leaningScore + 100) / 2).toFixed(1);
   const biasScore =
     analysis && typeof analysis.bias_score === 'number'
@@ -483,7 +813,7 @@ function ArticleAnalysisPanel({
 
         {loading && (
           <div className="status-banner status-loading" role="status">
-            Generating AI summary and bias analysis...
+            {loadingMessage || 'Generating AI summary and bias analysis...'}
           </div>
         )}
 
@@ -497,7 +827,7 @@ function ArticleAnalysisPanel({
                   className="retry-button"
                   onClick={onOpenApiKeySetup}
                 >
-                  Add Google API Key
+                  {isSignedIn ? 'Add Google API Key' : 'Log in'}
                 </button>
               )}
               <button
@@ -523,37 +853,45 @@ function ArticleAnalysisPanel({
                     : 'Headline & snippet'}
                 </span>
               </div>
+              {analysis.analysis_source !== 'full_article' && (
+                <p className="analysis-limited-note">
+                  Limited source material: full article extraction was unavailable, so this
+                  analysis uses the headline and RSS snippet.
+                </p>
+              )}
               <p className="analysis-summary-text">{analysis.summary}</p>
             </section>
 
             <section className="analysis-section" aria-label="Bias meter">
               <h3 className="analysis-heading">Bias Meter</h3>
 
-              <div className="meter-block">
-                <div className="meter-label-row">
-                  <span>Political Leaning</span>
-                  <strong>
-                    {analysis.bias_leaning} (
-                    {leaningScore > 0 ? `+${leaningScore}` : leaningScore})
-                  </strong>
-                </div>
-                <div
-                  className="leaning-track"
-                  aria-label={`Political leaning: ${analysis.bias_leaning}`}
-                >
-                  <div className="leaning-center-tick" />
+              {showPoliticalLeaning && (
+                <div className="meter-block">
+                  <div className="meter-label-row">
+                    <span>Political Leaning</span>
+                    <strong>
+                      {analysis.bias_leaning} (
+                      {leaningScore > 0 ? `+${leaningScore}` : leaningScore})
+                    </strong>
+                  </div>
                   <div
-                    className="leaning-marker"
-                    style={{ left: `${leaningPercent}%` }}
-                    title={`Leaning score: ${leaningScore}`}
-                  />
+                    className="leaning-track"
+                    aria-label={`Political leaning: ${analysis.bias_leaning}`}
+                  >
+                    <div className="leaning-center-tick" />
+                    <div
+                      className="leaning-marker"
+                      style={{ left: `${leaningPercent}%` }}
+                      title={`Leaning score: ${leaningScore}`}
+                    />
+                  </div>
+                  <div className="leaning-scale-labels">
+                    <span>Left</span>
+                    <span>Center</span>
+                    <span>Right</span>
+                  </div>
                 </div>
-                <div className="leaning-scale-labels">
-                  <span>Left</span>
-                  <span>Center</span>
-                  <span>Right</span>
-                </div>
-              </div>
+              )}
 
               <div className="meter-block">
                 <div className="meter-label-row">
@@ -590,7 +928,319 @@ function ArticleAnalysisPanel({
                   </ul>
                 )}
             </section>
+
+            <section
+              className="analysis-section comparison-section"
+              aria-label="How Other Publishers Cover This Story"
+            >
+              <div className="analysis-header-row">
+                <h3 className="analysis-heading">How Other Publishers Cover This Story</h3>
+                {comparison && !comparisonLoading && (
+                  <button
+                    type="button"
+                    className="comparison-refresh-button"
+                    onClick={onRecompare}
+                  >
+                    Refresh
+                  </button>
+                )}
+              </div>
+
+              {!comparison && !comparisonLoading && !comparisonError && (
+                <div className="comparison-prompt-box">
+                  <p className="comparison-prompt-copy">
+                    Discover how other publishers frame this event, highlight common facts, and spot conflicting claims. Generating a new comparison uses your Google API key tokens.
+                  </p>
+                  <button
+                    type="button"
+                    className="comparison-trigger-button"
+                    onClick={onCompare}
+                  >
+                    Compare Publishers
+                  </button>
+                </div>
+              )}
+
+              {comparisonLoading && (
+                <div className="status-banner status-loading" aria-live="polite">
+                  {comparisonStatusText || 'Finding related publisher coverage & comparing...'}
+                </div>
+              )}
+
+              {comparisonError && !comparisonLoading && (
+                <div className="status-banner status-error" role="alert">
+                  <span>{comparisonError}</span>
+                  <div className="error-actions">
+                    {/api key|log in|authentication/i.test(comparisonError) && (
+                      <button
+                        type="button"
+                        className="retry-button"
+                        onClick={onOpenApiKeySetup}
+                      >
+                        {isSignedIn ? 'Add Google API Key' : 'Log in'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="retry-button"
+                      onClick={onRetryComparison}
+                    >
+                      Retry Comparison
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {comparison && !comparisonLoading && (
+                <div className="comparison-content">
+                  {comparison.source_context_mode !== 'full_article' && (
+                    <p className="analysis-limited-note">
+                      {comparison.source_context_mode === 'mixed'
+                        ? 'Partial source depth: full text was available for some publishers while others relied on RSS snippets.'
+                        : 'Limited source material: full article extraction was unavailable, so this comparison relies on headlines and RSS snippets.'}
+                    </p>
+                  )}
+
+                  {Array.isArray(comparison.compared_articles) &&
+                  comparison.compared_articles.length > 0 ? (
+                    <>
+                      <div className="comparison-cards-list">
+                        {comparison.compared_articles.map((item, idx) => (
+                          <ComparedPublisherCard
+                            key={(item && item.link) || idx}
+                            item={item}
+                          />
+                        ))}
+                      </div>
+
+                      {Array.isArray(comparison.common_facts) &&
+                        comparison.common_facts.length > 0 && (
+                          <div className="comparison-block">
+                            <h4 className="comparison-subheading">Commonly Reported Facts</h4>
+                            <ul className="comparison-list">
+                              {comparison.common_facts.map((entry, idx) => (
+                                <li key={idx}>
+                                  <span>{entry.fact}</span>
+                                  {Array.isArray(entry.cited_publishers) &&
+                                    entry.cited_publishers.length > 0 && (
+                                      <span className="comparison-citations">
+                                        {' '}
+                                        ({entry.cited_publishers.join(', ')})
+                                      </span>
+                                    )}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                      {Array.isArray(comparison.coverage_differences) &&
+                        comparison.coverage_differences.length > 0 && (
+                          <div className="comparison-block">
+                            <h4 className="comparison-subheading">Differences in Coverage</h4>
+                            <ul className="comparison-list">
+                              {comparison.coverage_differences.map((entry, idx) => (
+                                <li key={idx}>
+                                  <strong>{entry.publisher}</strong>
+                                  {entry.emphasis ? ` (${entry.emphasis})` : ''}: {entry.detail}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                      {Array.isArray(comparison.conflicting_claims) &&
+                        comparison.conflicting_claims.length > 0 && (
+                          <div className="comparison-block">
+                            <h4 className="comparison-subheading">Conflicting Claims</h4>
+                            <div className="comparison-conflicts">
+                              {comparison.conflicting_claims.map((conflict, idx) => (
+                                <div key={idx} className="comparison-conflict-item">
+                                  <strong>{conflict.topic}</strong>
+                                  <ul className="comparison-list">
+                                    {Array.isArray(conflict.claims) &&
+                                      conflict.claims.map((pos, pIdx) => (
+                                        <li key={pIdx}>
+                                          <strong>{pos.publisher}:</strong> {pos.claim}
+                                        </li>
+                                      ))}
+                                  </ul>
+                                  {conflict.resolution_note && (
+                                    <p className="comparison-note">{conflict.resolution_note}</p>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                      {comparison.headline_framing &&
+                        (comparison.headline_framing.summary ||
+                          (Array.isArray(comparison.headline_framing.comparisons) &&
+                            comparison.headline_framing.comparisons.length > 0)) && (
+                          <div className="comparison-block">
+                            <h4 className="comparison-subheading">
+                              Headline and Framing Analysis
+                            </h4>
+                            {comparison.headline_framing.summary && (
+                              <p className="comparison-note">
+                                {comparison.headline_framing.summary}
+                              </p>
+                            )}
+                            {Array.isArray(comparison.headline_framing.comparisons) &&
+                              comparison.headline_framing.comparisons.length > 0 && (
+                                <ul className="comparison-list">
+                                  {comparison.headline_framing.comparisons.map((note, idx) => (
+                                    <li key={idx}>
+                                      <strong>{note.publisher}:</strong> &ldquo;{note.headline}&rdquo;
+                                      {' — '}
+                                      {note.wording_and_tone}
+                                    </li>
+                                  ))}
+                                </ul>
+                              )}
+                          </div>
+                        )}
+
+                      {Array.isArray(comparison.missing_context) &&
+                        comparison.missing_context.length > 0 && (
+                          <div className="comparison-block">
+                            <h4 className="comparison-subheading">Missing Context</h4>
+                            <ul className="comparison-list">
+                              {comparison.missing_context.map((entry, idx) => (
+                                <li key={idx}>
+                                  <span>{entry.detail}</span>
+                                  {Array.isArray(entry.reported_by) &&
+                                    entry.reported_by.length > 0 && (
+                                      <span className="comparison-citations">
+                                        {' '}
+                                        (Reported by: {entry.reported_by.join(', ')})
+                                      </span>
+                                    )}
+                                  {entry.context_note ? ` — ${entry.context_note}` : ''}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                      {comparison.overall_comparison && (
+                        <div className="comparison-block">
+                          <h4 className="comparison-subheading">Overall Comparison</h4>
+                          <p className="comparison-overall">{comparison.overall_comparison}</p>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <p className="comparison-empty">
+                      {comparison.overall_comparison ||
+                        'No closely matching coverage from other publishers was found for this event.'}
+                    </p>
+                  )}
+                </div>
+              )}
+            </section>
           </div>
+        )}
+
+        {(!loading || factCheck || factCheckLoading || factCheckError) && (
+          <section
+            className="analysis-section factcheck-section"
+            aria-label="AI Fact Check"
+          >
+            <div className="analysis-header-row">
+              <h3 className="analysis-heading">AI Fact Check</h3>
+              {factCheck && !factCheckLoading && (
+                <button
+                  type="button"
+                  className="comparison-refresh-button"
+                  onClick={onRecheckFactCheck}
+                >
+                  Re-check
+                </button>
+              )}
+            </div>
+
+            {!factCheck && !factCheckLoading && !factCheckError && (
+              <div className="comparison-prompt-box">
+                <p className="comparison-prompt-copy">
+                  Extract key verifiable claims from this article and cross-check them against independent reporting. Running a new fact-check uses your Google API key tokens.
+                </p>
+                <button
+                  type="button"
+                  className="comparison-trigger-button"
+                  onClick={onFactCheck}
+                >
+                  Fact-Check Claims
+                </button>
+              </div>
+            )}
+
+            {factCheckLoading && (
+              <div className="status-banner status-loading" role="status" aria-live="polite">
+                {factCheckStatusText || 'Extracting factual claims and checking evidence...'}
+              </div>
+            )}
+
+            {factCheckError && !factCheckLoading && (
+              <div className="status-banner status-error" role="alert">
+                <span>{factCheckError}</span>
+                <div className="error-actions">
+                  {/api key|log in|authentication/i.test(factCheckError) && (
+                    <button
+                      type="button"
+                      className="retry-button"
+                      onClick={onOpenApiKeySetup}
+                    >
+                      {isSignedIn ? 'Add Google API Key' : 'Log in'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="retry-button"
+                    onClick={onRetryFactCheck}
+                  >
+                    Retry Fact Check
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {factCheck && !factCheckLoading && (
+              <div className="factcheck-content">
+                {factCheck.source_context_mode !== 'full_article' && (
+                  <p className="analysis-limited-note">
+                    {factCheck.source_context_mode === 'mixed'
+                      ? 'Partial source depth: full article text was available for some evidence sources while others relied on RSS snippets.'
+                      : 'Limited source material: evidence checks relied on RSS snippets because full article extraction was unavailable.'}
+                  </p>
+                )}
+
+                {factCheck.overall_summary && (
+                  <p className="factcheck-overall-summary">{factCheck.overall_summary}</p>
+                )}
+
+                {factCheck.coverage_note && (
+                  <p className="factcheck-coverage-note">{factCheck.coverage_note}</p>
+                )}
+
+                {Array.isArray(factCheck.claims) && factCheck.claims.length > 0 ? (
+                  <div className="factcheck-claims-list">
+                    {factCheck.claims.map((claim, idx) => (
+                      <FactCheckedClaimCard
+                        key={(claim && claim.claim_id) || idx}
+                        claim={claim}
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <p className="comparison-empty">
+                    No independently verifiable factual claims were identified in this article.
+                  </p>
+                )}
+              </div>
+            )}
+          </section>
         )}
 
         <div className="pane-footer">
@@ -622,20 +1272,31 @@ function ArticleAnalysisPanel({
 function App() {
   const [theme, setTheme] = useState(getInitialTheme);
   const [queryInput, setQueryInput] = useState('');
-  const [activeQuery, setActiveQuery] = useState('');
+  const [activeQuery, setActiveQuery] = useState('Top Stories');
+  const [feedMode, setFeedMode] = useState('homepage');
   const [skip, setSkip] = useState(0);
   const [articles, setArticles] = useState([]);
   const [totalArticles, setTotalArticles] = useState(0);
-  const [newArticlesSaved, setNewArticlesSaved] = useState(0);
+  const [feedStale, setFeedStale] = useState(false);
+  const [feedCached, setFeedCached] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [hasSearched, setHasSearched] = useState(false);
   const [searchRevision, setSearchRevision] = useState(0);
 
   const [selectedArticle, setSelectedArticle] = useState(null);
-  const [analysisById, setAnalysisById] = useState({});
+  const [analysisByKey, setAnalysisByKey] = useState({});
   const [analysisLoading, setAnalysisLoading] = useState(false);
+  const [analysisStatusText, setAnalysisStatusText] = useState(null);
   const [analysisError, setAnalysisError] = useState(null);
+  const [comparisonByKey, setComparisonByKey] = useState({});
+  const [comparisonLoading, setComparisonLoading] = useState(false);
+  const [comparisonStatusText, setComparisonStatusText] = useState(null);
+  const [comparisonError, setComparisonError] = useState(null);
+  const [factCheckByKey, setFactCheckByKey] = useState({});
+  const [factCheckLoading, setFactCheckLoading] = useState(false);
+  const [factCheckStatusText, setFactCheckStatusText] = useState(null);
+  const [factCheckError, setFactCheckError] = useState(null);
 
   const [authToken, setAuthToken] = useState(getInitialToken);
   const [currentUser, setCurrentUser] = useState(null);
@@ -650,6 +1311,11 @@ function App() {
 
   const abortControllerRef = useRef(null);
   const analysisAbortRef = useRef(null);
+  const activeAnalysisKeyRef = useRef(null);
+  const comparisonAbortRef = useRef(null);
+  const activeComparisonKeyRef = useRef(null);
+  const factCheckAbortRef = useRef(null);
+  const activeFactCheckKeyRef = useRef(null);
   const userMenuRef = useRef(null);
   const skipNextAuthFetchRef = useRef(false);
 
@@ -728,55 +1394,210 @@ function App() {
       if (analysisAbortRef.current) {
         analysisAbortRef.current.abort();
       }
+      if (comparisonAbortRef.current) {
+        comparisonAbortRef.current.abort();
+      }
+      if (factCheckAbortRef.current) {
+        factCheckAbortRef.current.abort();
+      }
     };
   }, []);
 
-  const missingImageIdsKey = articles
-    .filter((article) => article.id != null && !extractArticleImage(article))
-    .map((article) => article.id)
-    .join(',');
+  const articlesRef = useRef(articles);
+  articlesRef.current = articles;
+  const failedImageLinksRef = useRef(new Set());
 
   useEffect(() => {
-    if (!missingImageIdsKey) {
+    failedImageLinksRef.current = new Set();
+
+    const hasInitialMissing = articlesRef.current.some(
+      (article) =>
+        !extractArticleImage(article) && (article.id != null || article.link)
+    );
+    if (!hasInitialMissing) {
       return undefined;
     }
 
-    const ids = missingImageIdsKey.split(',').map(Number);
     const controller = new AbortController();
-    const timers = IMAGE_POLL_DELAYS_MS.map((delayMs) =>
-      setTimeout(async () => {
-        if (controller.signal.aborted) {
+    let stopped = false;
+    let timers = [];
+
+    function stopPolling() {
+      if (stopped) {
+        return;
+      }
+      stopped = true;
+      timers.forEach((timerId) => clearTimeout(timerId));
+      controller.abort();
+    }
+
+    async function runPollTick() {
+      if (stopped || controller.signal.aborted) {
+        return;
+      }
+
+      const pendingItems = articlesRef.current.filter((article) => {
+        if (extractArticleImage(article)) {
+          return false;
+        }
+        const link = typeof article.link === 'string' ? article.link.trim() : '';
+        if (link && failedImageLinksRef.current.has(link)) {
+          return false;
+        }
+        return article.id != null || Boolean(link);
+      });
+      if (pendingItems.length === 0) {
+        stopPolling();
+        return;
+      }
+
+      const ids = pendingItems
+        .map((article) => article.id)
+        .filter((id) => id != null);
+      const links = pendingItems
+        .map((article) =>
+          typeof article.link === 'string' ? article.link.trim() : ''
+        )
+        .filter(Boolean);
+
+      try {
+        const data = await fetchArticleImages({
+          ids,
+          links,
+          signal: controller.signal,
+        });
+        if (stopped || controller.signal.aborted) {
           return;
         }
-        try {
-          const data = await fetchArticleImages({ ids, signal: controller.signal });
-          const imageMap = data && data.images ? data.images : {};
-          if (Object.keys(imageMap).length === 0) {
-            return;
-          }
-          setArticles((prev) =>
-            prev.map((item) =>
-              imageMap[item.id] && !item.img_url
-                ? { ...item, img_url: imageMap[item.id] }
-                : item
-            )
-          );
-          setSelectedArticle((prev) =>
-            prev && imageMap[prev.id] && !prev.img_url
-              ? { ...prev, img_url: imageMap[prev.id] }
-              : prev
-          );
-        } catch (err) {
-          // Ignore background poll cancellation/transient failures cleanly.
+
+        const imageById = data && data.images ? data.images : {};
+        const imageByLink =
+          data && data.images_by_link ? data.images_by_link : {};
+        if (Array.isArray(data && data.failed_links)) {
+          data.failed_links.forEach((failedLink) => {
+            if (typeof failedLink === 'string' && failedLink.trim()) {
+              failedImageLinksRef.current.add(failedLink.trim());
+            }
+          });
         }
-      }, delayMs)
+
+        if (
+          Object.keys(imageById).length > 0 ||
+          Object.keys(imageByLink).length > 0
+        ) {
+          setArticles((prev) =>
+            prev.map((item) => {
+              if (item.img_url) {
+                return item;
+              }
+              const nextUrl =
+                (item.id != null && imageById[item.id]) ||
+                (item.link && imageByLink[item.link]);
+              return nextUrl ? { ...item, img_url: nextUrl } : item;
+            })
+          );
+          setSelectedArticle((prev) => {
+            if (!prev || prev.img_url) {
+              return prev;
+            }
+            const nextUrl =
+              (prev.id != null && imageById[prev.id]) ||
+              (prev.link && imageByLink[prev.link]);
+            return nextUrl ? { ...prev, img_url: nextUrl } : prev;
+          });
+        }
+
+        const allResolvedNow = pendingItems.every((item) => {
+          const link = typeof item.link === 'string' ? item.link.trim() : '';
+          return (
+            (item.id != null && Boolean(imageById[item.id])) ||
+            (link && Boolean(imageByLink[link]))
+          );
+        });
+        if (allResolvedNow) {
+          stopPolling();
+          return;
+        }
+
+        if (Array.isArray(data && data.pending_links)) {
+          const stillPendingSet = new Set(data.pending_links);
+          const anyStillPending = pendingItems.some((item) => {
+            const link = typeof item.link === 'string' ? item.link.trim() : '';
+            const resolvedNow =
+              (item.id != null && Boolean(imageById[item.id])) ||
+              (link && Boolean(imageByLink[link]));
+            return !resolvedNow && link && stillPendingSet.has(link);
+          });
+          if (!anyStillPending) {
+            stopPolling();
+          }
+        }
+      } catch (err) {
+        // Ignore background poll cancellation/transient failures until deadline.
+      }
+    }
+
+    timers = IMAGE_POLL_DELAYS_MS.map((delayMs) =>
+      setTimeout(runPollTick, delayMs)
     );
 
     return () => {
-      controller.abort();
-      timers.forEach((timerId) => clearTimeout(timerId));
+      stopPolling();
     };
-  }, [missingImageIdsKey, searchRevision]);
+  }, [searchRevision]);
+
+  const runHomepageFeed = useCallback(async (nextSkip = 0) => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setLoading(true);
+    setError(null);
+    setFeedMode('homepage');
+    setActiveQuery('Top Stories');
+    setSkip(nextSkip);
+    setSelectedArticle(null);
+    setAnalysisLoading(false);
+    setAnalysisStatusText(null);
+    setAnalysisError(null);
+    activeAnalysisKeyRef.current = null;
+
+    try {
+      const data = await fetchHomepageFeed({
+        skip: nextSkip,
+        limit: PAGE_SIZE,
+        signal: controller.signal,
+      });
+
+      if (controller.signal.aborted) {
+        return;
+      }
+
+      setArticles(Array.isArray(data.articles) ? data.articles : []);
+      setTotalArticles(typeof data.total_articles === 'number' ? data.total_articles : 0);
+      setFeedStale(Boolean(data.stale));
+      setFeedCached(Boolean(data.cached));
+      setSkip(typeof data.skip === 'number' ? data.skip : nextSkip);
+      setHasSearched(true);
+      setSearchRevision((prev) => prev + 1);
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return;
+      }
+      setError(err && err.message ? err.message : 'Failed to load homepage news.');
+      setHasSearched(true);
+    } finally {
+      if (abortControllerRef.current === controller) {
+        setLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    runHomepageFeed(0);
+  }, [runHomepageFeed]);
 
   async function runSearch(searchQuery, nextSkip) {
     if (abortControllerRef.current) {
@@ -787,11 +1608,14 @@ function App() {
 
     setLoading(true);
     setError(null);
+    setFeedMode('search');
     setActiveQuery(searchQuery);
     setSkip(nextSkip);
     setSelectedArticle(null);
     setAnalysisLoading(false);
+    setAnalysisStatusText(null);
     setAnalysisError(null);
+    activeAnalysisKeyRef.current = null;
 
     try {
       const data = await searchArticles({
@@ -807,9 +1631,8 @@ function App() {
 
       setArticles(Array.isArray(data.articles) ? data.articles : []);
       setTotalArticles(typeof data.total_articles === 'number' ? data.total_articles : 0);
-      setNewArticlesSaved(
-        typeof data.new_articles_saved === 'number' ? data.new_articles_saved : 0
-      );
+      setFeedStale(Boolean(data.stale));
+      setFeedCached(Boolean(data.cached));
       setSkip(typeof data.skip === 'number' ? data.skip : nextSkip);
       setHasSearched(true);
       setSearchRevision((prev) => prev + 1);
@@ -830,38 +1653,33 @@ function App() {
     article,
     { force = false, userOverride = null, tokenOverride = null } = {}
   ) {
-    if (!article || article.id == null) {
+    const articleKey = getArticleKey(article);
+    if (!article || !articleKey) {
       return;
     }
 
     const effectiveUser = userOverride || currentUser;
     const effectiveToken = tokenOverride || authToken;
 
+    if (!force && analysisByKey[articleKey] && analysisByKey[articleKey].status === 'completed') {
+      setAnalysisError(null);
+      setAnalysisLoading(false);
+      setAnalysisStatusText(null);
+      return;
+    }
+
     if (!effectiveToken || !effectiveUser) {
       if (analysisAbortRef.current) {
         analysisAbortRef.current.abort();
       }
+      activeAnalysisKeyRef.current = null;
       setAnalysisLoading(false);
-      setAnalysisError(
-        'Log in and add your Google API key in your profile menu to generate AI analysis.'
-      );
+      setAnalysisStatusText(null);
+      setAnalysisError('Please log in to view or generate AI analysis.');
       return;
     }
 
-    if (!effectiveUser.has_google_api_key) {
-      if (analysisAbortRef.current) {
-        analysisAbortRef.current.abort();
-      }
-      setAnalysisLoading(false);
-      setAnalysisError(
-        'No Google API key set on your account. Add your Google API key in your profile menu to generate AI analysis.'
-      );
-      return;
-    }
-
-    if (!force && analysisById[article.id]) {
-      setAnalysisError(null);
-      setAnalysisLoading(false);
+    if (!force && activeAnalysisKeyRef.current === articleKey && analysisLoading) {
       return;
     }
 
@@ -870,21 +1688,75 @@ function App() {
     }
     const controller = new AbortController();
     analysisAbortRef.current = controller;
+    activeAnalysisKeyRef.current = articleKey;
 
     setAnalysisLoading(true);
     setAnalysisError(null);
+    setAnalysisStatusText('Checking saved analysis...');
 
     try {
-      const result = await analyzeArticle({
+      let result = await analyzeArticle({
+        article,
         articleId: article.id,
         force,
         token: effectiveToken,
         signal: controller.signal,
       });
+
       if (controller.signal.aborted) {
         return;
       }
-      setAnalysisById((prev) => ({ ...prev, [article.id]: result }));
+
+      if (result && result.article_id != null && article.id == null) {
+        const assignedId = result.article_id;
+        setArticles((prev) =>
+          prev.map((item) =>
+            getArticleKey(item) === articleKey && item.id == null
+              ? { ...item, id: assignedId }
+              : item
+          )
+        );
+        setSelectedArticle((prev) =>
+          prev && getArticleKey(prev) === articleKey && prev.id == null
+            ? { ...prev, id: assignedId }
+            : prev
+        );
+      }
+
+      if (result && result.status === 'pending') {
+        setAnalysisStatusText('Extracting article & generating AI analysis...');
+        const targetId = result.article_id ?? article.id;
+        let attempts = 0;
+        while (
+          result &&
+          result.status === 'pending' &&
+          targetId != null &&
+          attempts < MAX_ANALYSIS_POLL_ATTEMPTS
+        ) {
+          attempts += 1;
+          await waitWithAbort(ANALYSIS_POLL_INTERVAL_MS, controller.signal);
+          result = await fetchArticleAnalysis({
+            articleId: targetId,
+            token: effectiveToken,
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted) {
+            return;
+          }
+        }
+      }
+
+      if (!result || result.status === 'pending') {
+        setAnalysisError('AI analysis is taking longer than expected. Click Retry to check again.');
+        return;
+      }
+
+      if (result.status === 'failed') {
+        setAnalysisError(result.error_message || 'Failed to generate AI analysis.');
+        return;
+      }
+
+      setAnalysisByKey((prev) => ({ ...prev, [articleKey]: result }));
     } catch (err) {
       if (err && err.name === 'AbortError') {
         return;
@@ -899,12 +1771,259 @@ function App() {
       );
     } finally {
       if (analysisAbortRef.current === controller) {
+        activeAnalysisKeyRef.current = null;
         setAnalysisLoading(false);
+        setAnalysisStatusText(null);
+      }
+    }
+  }
+
+  async function loadArticleComparison(
+    article,
+    { force = false, userOverride = null, tokenOverride = null } = {}
+  ) {
+    const articleKey = getArticleKey(article);
+    if (!article || !articleKey) {
+      return;
+    }
+
+    const effectiveUser = userOverride || currentUser;
+    const effectiveToken = tokenOverride || authToken;
+
+    if (!force && comparisonByKey[articleKey] && comparisonByKey[articleKey].status === 'completed') {
+      setComparisonError(null);
+      setComparisonLoading(false);
+      setComparisonStatusText(null);
+      return;
+    }
+
+    if (!effectiveToken || !effectiveUser) {
+      return;
+    }
+
+    if (!force && activeComparisonKeyRef.current === articleKey && comparisonLoading) {
+      return;
+    }
+
+    if (comparisonAbortRef.current) {
+      comparisonAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    comparisonAbortRef.current = controller;
+    activeComparisonKeyRef.current = articleKey;
+
+    setComparisonLoading(true);
+    setComparisonError(null);
+    setComparisonStatusText('Discovering how other publishers cover this event...');
+
+    try {
+      let result = await compareArticle({
+        article,
+        articleId: article.id,
+        force,
+        token: effectiveToken,
+        signal: controller.signal,
+      });
+
+      if (controller.signal.aborted) {
+        return;
+      }
+      if (!result || typeof result.status !== 'string') {
+        return;
+      }
+
+      if (result.status === 'pending') {
+        setComparisonStatusText('Comparing facts, headlines, and framing across publishers...');
+        const targetId = result.article_id ?? article.id;
+        let attempts = 0;
+        while (
+          result &&
+          result.status === 'pending' &&
+          targetId != null &&
+          attempts < MAX_ANALYSIS_POLL_ATTEMPTS
+        ) {
+          attempts += 1;
+          await waitWithAbort(ANALYSIS_POLL_INTERVAL_MS, controller.signal);
+          result = await fetchArticleComparison({
+            articleId: targetId,
+            token: effectiveToken,
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted) {
+            return;
+          }
+        }
+      }
+
+      if (!result || result.status === 'pending') {
+        setComparisonError(
+          'Cross-publisher comparison is taking longer than expected. Click Retry Comparison.'
+        );
+        return;
+      }
+
+      if (result.status === 'failed') {
+        setComparisonError(
+          result.error_message || 'Failed to generate cross-publisher comparison.'
+        );
+        return;
+      }
+
+      setComparisonByKey((prev) => ({ ...prev, [articleKey]: result }));
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return;
+      }
+      if (err && err.status === 401) {
+        return;
+      }
+      setComparisonError(
+        err && err.message ? err.message : 'Failed to generate cross-publisher comparison.'
+      );
+    } finally {
+      if (comparisonAbortRef.current === controller) {
+        activeComparisonKeyRef.current = null;
+        setComparisonLoading(false);
+        setComparisonStatusText(null);
+      }
+    }
+  }
+
+  async function loadArticleFactCheck(
+    article,
+    { force = false, userOverride = null, tokenOverride = null } = {}
+  ) {
+    if (!article) {
+      return;
+    }
+
+    const articleKey = getArticleKey(article);
+    if (!articleKey) {
+      return;
+    }
+
+    const effectiveUser = userOverride || currentUser;
+    const effectiveToken = tokenOverride || authToken;
+
+    if (!force && factCheckByKey[articleKey] && factCheckByKey[articleKey].status === 'completed') {
+      setFactCheckError(null);
+      setFactCheckLoading(false);
+      setFactCheckStatusText(null);
+      return;
+    }
+
+    if (!effectiveToken || !effectiveUser) {
+      setFactCheckError('Please log in to run AI fact-checking.');
+      return;
+    }
+
+    if (!force && activeFactCheckKeyRef.current === articleKey && factCheckLoading) {
+      return;
+    }
+
+    if (factCheckAbortRef.current) {
+      factCheckAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    factCheckAbortRef.current = controller;
+    activeFactCheckKeyRef.current = articleKey;
+
+    setFactCheckLoading(true);
+    setFactCheckError(null);
+    setFactCheckStatusText('Extracting verifiable claims from this article...');
+
+    try {
+      let result = await factCheckArticle({
+        article,
+        articleId: article.id,
+        force,
+        token: effectiveToken,
+        signal: controller.signal,
+      });
+
+      if (controller.signal.aborted) {
+        return;
+      }
+      if (!result || typeof result.status !== 'string') {
+        return;
+      }
+
+      if (result.status === 'pending') {
+        setFactCheckStatusText('Searching independent reporting and checking claims...');
+        const targetId = result.article_id ?? article.id;
+        let attempts = 0;
+        while (
+          result &&
+          result.status === 'pending' &&
+          targetId != null &&
+          attempts < MAX_ANALYSIS_POLL_ATTEMPTS
+        ) {
+          attempts += 1;
+          await waitWithAbort(ANALYSIS_POLL_INTERVAL_MS, controller.signal);
+          result = await fetchArticleFactCheck({
+            articleId: targetId,
+            token: effectiveToken,
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted) {
+            return;
+          }
+        }
+      }
+
+      if (!result || result.status === 'pending') {
+        setFactCheckError(
+          'AI fact-checking is taking longer than expected. Click Retry Fact Check.'
+        );
+        return;
+      }
+
+      if (result.status === 'failed') {
+        setFactCheckError(result.error_message || 'Failed to generate AI fact-check.');
+        return;
+      }
+
+      setFactCheckByKey((prev) => ({ ...prev, [articleKey]: result }));
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return;
+      }
+      if (err && err.status === 401) {
+        setFactCheckError('Session expired. Please log in to run AI fact-checking.');
+        return;
+      }
+      setFactCheckError(
+        err && err.message ? err.message : 'Failed to generate AI fact-check.'
+      );
+    } finally {
+      if (factCheckAbortRef.current === controller) {
+        activeFactCheckKeyRef.current = null;
+        setFactCheckLoading(false);
+        setFactCheckStatusText(null);
       }
     }
   }
 
   function handleSelectArticle(article) {
+    const isSameArticle =
+      selectedArticle && getArticleKey(selectedArticle) === getArticleKey(article);
+    if (isSameArticle && activeAnalysisKeyRef.current === getArticleKey(article)) {
+      return;
+    }
+    if (comparisonAbortRef.current) {
+      comparisonAbortRef.current.abort();
+    }
+    if (factCheckAbortRef.current) {
+      factCheckAbortRef.current.abort();
+    }
+    activeComparisonKeyRef.current = null;
+    activeFactCheckKeyRef.current = null;
+    setComparisonLoading(false);
+    setComparisonStatusText(null);
+    setComparisonError(null);
+    setFactCheckLoading(false);
+    setFactCheckStatusText(null);
+    setFactCheckError(null);
     setSelectedArticle(article);
     loadArticleAnalysis(article);
   }
@@ -913,9 +2032,25 @@ function App() {
     if (analysisAbortRef.current) {
       analysisAbortRef.current.abort();
     }
+    if (comparisonAbortRef.current) {
+      comparisonAbortRef.current.abort();
+    }
+    if (factCheckAbortRef.current) {
+      factCheckAbortRef.current.abort();
+    }
+    activeAnalysisKeyRef.current = null;
+    activeComparisonKeyRef.current = null;
+    activeFactCheckKeyRef.current = null;
     setSelectedArticle(null);
     setAnalysisLoading(false);
+    setAnalysisStatusText(null);
     setAnalysisError(null);
+    setComparisonLoading(false);
+    setComparisonStatusText(null);
+    setComparisonError(null);
+    setFactCheckLoading(false);
+    setFactCheckStatusText(null);
+    setFactCheckError(null);
   }
 
   function handleToggleTheme() {
@@ -928,7 +2063,9 @@ function App() {
     skipNextAuthFetchRef.current = Boolean(token && user);
     setAuthToken(token);
     setCurrentUser(user);
-    setAnalysisById({});
+    setAnalysisByKey({});
+    setComparisonByKey({});
+    setFactCheckByKey({});
     try {
       window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
     } catch (err) {
@@ -938,19 +2075,22 @@ function App() {
 
     if (pendingApiKeyAfterAuth) {
       setPendingApiKeyAfterAuth(false);
-      setUserMenuOpen(true);
-      setShowApiKeyForm(true);
-      setApiKeyError(null);
-      setApiKeyStatus(null);
-    } else if (selectedArticle && user && user.has_google_api_key) {
+      if (user && user.has_google_api_key && selectedArticle) {
+        loadArticleAnalysis(selectedArticle, {
+          userOverride: user,
+          tokenOverride: token,
+        });
+      } else {
+        setUserMenuOpen(true);
+        setShowApiKeyForm(true);
+        setApiKeyError(null);
+        setApiKeyStatus(null);
+      }
+    } else if (selectedArticle) {
       loadArticleAnalysis(selectedArticle, {
         userOverride: user,
         tokenOverride: token,
       });
-    } else if (selectedArticle && user && !user.has_google_api_key) {
-      setAnalysisError(
-        'No Google API key set on your account. Add your Google API key in your profile menu to generate AI analysis.'
-      );
     }
   }
 
@@ -958,12 +2098,30 @@ function App() {
     if (analysisAbortRef.current) {
       analysisAbortRef.current.abort();
     }
+    if (comparisonAbortRef.current) {
+      comparisonAbortRef.current.abort();
+    }
+    if (factCheckAbortRef.current) {
+      factCheckAbortRef.current.abort();
+    }
+    activeAnalysisKeyRef.current = null;
+    activeComparisonKeyRef.current = null;
+    activeFactCheckKeyRef.current = null;
     setAuthToken('');
     setCurrentUser(null);
     setSelectedArticle(null);
-    setAnalysisById({});
+    setAnalysisByKey({});
     setAnalysisLoading(false);
+    setAnalysisStatusText(null);
     setAnalysisError(null);
+    setComparisonByKey({});
+    setComparisonLoading(false);
+    setComparisonStatusText(null);
+    setComparisonError(null);
+    setFactCheckByKey({});
+    setFactCheckLoading(false);
+    setFactCheckStatusText(null);
+    setFactCheckError(null);
     setShowApiKeyForm(false);
     setApiKeyInput('');
     setApiKeyStatus(null);
@@ -1035,16 +2193,12 @@ function App() {
       if (analysisAbortRef.current) {
         analysisAbortRef.current.abort();
       }
+      activeAnalysisKeyRef.current = null;
       setCurrentUser(updatedUser);
-      setAnalysisById({});
       setAnalysisLoading(false);
+      setAnalysisStatusText(null);
       setShowApiKeyForm(false);
       setApiKeyStatus('Google API key removed.');
-      if (selectedArticle) {
-        setAnalysisError(
-          'No Google API key set on your account. Add your Google API key in your profile menu to generate AI analysis.'
-        );
-      }
     } catch (err) {
       if (err && err.status === 401) {
         handleLogout();
@@ -1072,24 +2226,38 @@ function App() {
   }
 
   function handlePreviousPage() {
-    if (!activeQuery || loading || skip <= 0) {
+    if (loading || skip <= 0) {
       return;
     }
-    runSearch(activeQuery, Math.max(0, skip - PAGE_SIZE));
+    const nextSkip = Math.max(0, skip - PAGE_SIZE);
+    if (feedMode === 'homepage') {
+      runHomepageFeed(nextSkip);
+    } else if (activeQuery) {
+      runSearch(activeQuery, nextSkip);
+    }
   }
 
   function handleNextPage() {
-    if (!activeQuery || loading || skip + PAGE_SIZE >= totalArticles) {
+    if (loading || skip + PAGE_SIZE >= totalArticles) {
       return;
     }
-    runSearch(activeQuery, skip + PAGE_SIZE);
+    const nextSkip = skip + PAGE_SIZE;
+    if (feedMode === 'homepage') {
+      runHomepageFeed(nextSkip);
+    } else if (activeQuery) {
+      runSearch(activeQuery, nextSkip);
+    }
   }
 
   function handleRetry() {
-    if (!activeQuery || loading) {
+    if (loading) {
       return;
     }
-    runSearch(activeQuery, skip);
+    if (feedMode === 'homepage') {
+      runHomepageFeed(skip);
+    } else if (activeQuery) {
+      runSearch(activeQuery, skip);
+    }
   }
 
   const currentPage = Math.floor(skip / PAGE_SIZE) + 1;
@@ -1106,13 +2274,21 @@ function App() {
     <div className="App" data-theme={theme}>
       <header className="topbar">
         <div className="topbar-inner">
-          <div className="brand-lockup">
+          <button
+            type="button"
+            className="brand-lockup brand-button"
+            onClick={() => {
+              setQueryInput('');
+              runHomepageFeed(0);
+            }}
+            aria-label="News Unbiased homepage"
+          >
             <img src={logo} alt="News Unbiased logo" className="brand-logo" />
             <div className="brand-text">
               <span className="brand-name">News Unbiased</span>
               <span className="brand-tag">Independent News Lens</span>
             </div>
-          </div>
+          </button>
 
           <form className="search-form" onSubmit={handleSubmit} role="search">
             <label htmlFor="search-query" className="sr-only">
@@ -1126,8 +2302,12 @@ function App() {
               value={queryInput}
               onChange={(event) => setQueryInput(event.target.value)}
             />
-            <button type="submit" className="search-button" disabled={loading}>
-              {loading ? 'Searching...' : 'Search'}
+            <button
+              type="submit"
+              className="search-button"
+              disabled={loading && feedMode === 'search'}
+            >
+              {loading && feedMode === 'search' ? 'Searching...' : 'Search'}
             </button>
           </form>
 
@@ -1332,14 +2512,15 @@ function App() {
           <div className="topic-ribbon-inner">
             {SUGGESTED_TOPICS.map((topic) => {
               const isActive =
-                activeQuery && activeQuery.toLowerCase() === topic.toLowerCase();
+                feedMode === 'search' &&
+                activeQuery &&
+                activeQuery.toLowerCase() === topic.toLowerCase();
               return (
                 <button
                   key={topic}
                   type="button"
                   className={`topic-pill ${isActive ? 'is-active' : ''}`}
                   onClick={() => handleTopicClick(topic)}
-                  disabled={loading}
                 >
                   {topic}
                 </button>
@@ -1402,23 +2583,30 @@ function App() {
                   </span>
                 </div>
                 <span className="saved-badge">
-                  {newArticlesSaved} new {newArticlesSaved === 1 ? 'article' : 'articles'}{' '}
-                  saved
+                  {feedStale
+                    ? 'Cached fallback feed'
+                    : feedCached
+                      ? 'Cached RSS feed'
+                      : 'Live RSS feed'}
                 </span>
               </div>
 
               <ul className="article-grid">
-                {articles.map((article) => (
-                  <ArticleCard
-                    key={article.id ?? article.link}
-                    article={article}
-                    isSelected={Boolean(
-                      selectedArticle && selectedArticle.id === article.id
-                    )}
-                    searchRevision={searchRevision}
-                    onSelect={handleSelectArticle}
-                  />
-                ))}
+                {articles.map((article, index) => {
+                  const key = getArticleKey(article);
+                  return (
+                    <ArticleCard
+                      key={key}
+                      article={article}
+                      isSelected={Boolean(
+                        selectedArticle && getArticleKey(selectedArticle) === key
+                      )}
+                      searchRevision={searchRevision}
+                      eagerLoad={index < 6}
+                      onSelect={handleSelectArticle}
+                    />
+                  );
+                })}
               </ul>
 
               <nav className="pagination" aria-label="Search results pagination">
@@ -1449,12 +2637,28 @@ function App() {
             {isSplitOpen && (
               <ArticleAnalysisPanel
                 article={selectedArticle}
-                analysis={analysisById[selectedArticle.id] || null}
+                analysis={analysisByKey[getArticleKey(selectedArticle)] || null}
                 loading={analysisLoading}
+                loadingMessage={analysisStatusText}
                 error={analysisError}
+                comparison={comparisonByKey[getArticleKey(selectedArticle)] || null}
+                comparisonLoading={comparisonLoading}
+                comparisonStatusText={comparisonStatusText}
+                comparisonError={comparisonError}
+                factCheck={factCheckByKey[getArticleKey(selectedArticle)] || null}
+                factCheckLoading={factCheckLoading}
+                factCheckStatusText={factCheckStatusText}
+                factCheckError={factCheckError}
+                isSignedIn={Boolean(currentUser)}
                 onClose={handleClosePanel}
-                onRetry={() => loadArticleAnalysis(selectedArticle)}
+                onRetry={() => loadArticleAnalysis(selectedArticle, { force: true })}
                 onReanalyze={() => loadArticleAnalysis(selectedArticle, { force: true })}
+                onCompare={() => loadArticleComparison(selectedArticle, { force: false })}
+                onRetryComparison={() => loadArticleComparison(selectedArticle, { force: true })}
+                onRecompare={() => loadArticleComparison(selectedArticle, { force: true })}
+                onFactCheck={() => loadArticleFactCheck(selectedArticle, { force: false })}
+                onRetryFactCheck={() => loadArticleFactCheck(selectedArticle, { force: true })}
+                onRecheckFactCheck={() => loadArticleFactCheck(selectedArticle, { force: true })}
                 onOpenApiKeySetup={handleOpenApiKeyFlow}
               />
             )}

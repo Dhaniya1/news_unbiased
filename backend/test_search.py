@@ -3,6 +3,8 @@ from datetime import datetime, timezone
 import json
 import os
 import socket
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -10,9 +12,19 @@ from io import BytesIO
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 
-from ai_analyzer import _article_text_cache, _gemini_thread_local
-from auth import create_access_token, reset_rate_limits
+from ai_analyzer import (
+    _article_text_cache,
+    _gemini_thread_local,
+    fetch_article_text_for_analysis,
+)
+from auth import create_access_token, encrypt_api_key, reset_rate_limits
+from comparison_engine import build_event_search_queries, discover_related_articles
 from dependencies import get_db
+from fact_check_engine import (
+    discover_evidence_for_claims,
+    extract_verifiable_claims,
+    verify_claims_against_evidence,
+)
 from image_extractor import (
     _decode_legacy_google_news_url,
     _fetched_html_cache,
@@ -20,20 +32,33 @@ from image_extractor import (
     _resolved_url_cache,
     extract_metadata_image_from_html,
     fetch_opengraph_image,
+    fetch_opengraph_images_batch,
     is_google_news_article_url,
+    is_negatively_cached,
     is_safe_fetch_url,
     is_valid_public_image_url,
     resolve_google_news_url,
 )
 from main import (
-    _backfill_missing_images,
+    _HOMEPAGE_CACHE_KEY,
+    _active_analysis_jobs,
+    _active_comparison_jobs,
+    _active_fact_check_jobs,
     _build_published_order_by,
+    _enrich_rss_images,
+    _ensured_analysis_binds,
+    _ensured_comparison_binds,
+    _ensured_fact_check_binds,
     _extract_image_url,
     _normalize_published_date,
+    _refresh_rss_feed_sync,
+    _rss_feed_cache,
+    _rss_image_cache,
+    _rss_image_executor,
     _rss_query_cache,
     app,
 )
-from models import ArticleAnalysis, Articles, User
+from models import ArticleAnalysis, ArticleComparison, ArticleFactCheck, Articles, User
 from sqlalchemy import create_engine
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import OperationalError
@@ -122,7 +147,14 @@ class SearchEndpointTests(unittest.TestCase):
         _resolved_url_cache.clear()
         _fetched_html_cache.clear()
         _rss_query_cache.clear()
+        _rss_image_cache.clear()
         _article_text_cache.clear()
+        _active_analysis_jobs.clear()
+        _active_comparison_jobs.clear()
+        _active_fact_check_jobs.clear()
+        _ensured_analysis_binds.clear()
+        _ensured_comparison_binds.clear()
+        _ensured_fact_check_binds.clear()
         _gemini_thread_local.conn = None
         reset_rate_limits()
         self.engine = create_engine(
@@ -171,21 +203,21 @@ class SearchEndpointTests(unittest.TestCase):
     def test_search_stores_new_articles_and_prevents_duplicates(self):
         feed_entries = [
             self._make_entry(
-                title="India economy grows rapidly",
-                link="https://example.com/1",
+                title="India economy grows rapidly - Reuters",
+                link="https://example.com/1?utm_source=feed",
                 published="Tue, 15 Dec 2026 10:00:00 GMT",
                 summary="Economic update from New Delhi.",
             ),
             self._make_entry(
-                title="Tech hubs in India expand",
+                title="Tech hubs in India expand - Mint",
                 link="https://example.com/2",
                 published="Wed, 16 Dec 2026 08:30:00 GMT",
                 summary="Software exports continue rising.",
             ),
-            # Intra-feed duplicate link should not be inserted twice or double-counted.
+            # Intra-feed duplicate canonical link should not appear twice.
             self._make_entry(
                 title="Duplicate RSS entry",
-                link="https://example.com/2",
+                link="https://example.com/2?utm_medium=social",
                 published="Wed, 16 Dec 2026 08:30:00 GMT",
                 summary="Duplicate summary.",
             ),
@@ -199,56 +231,49 @@ class SearchEndpointTests(unittest.TestCase):
 
         self.assertEqual(status1, 200)
         self.assertEqual(body1["query"], "India")
-        self.assertEqual(body1["new_articles_saved"], 2)
+        self.assertEqual(body1["new_articles_saved"], 0)
         self.assertEqual(body1["total_articles"], 2)
         self.assertEqual(body1["skip"], 0)
         self.assertEqual(body1["limit"], 20)
+        self.assertFalse(body1["cached"])
         self.assertEqual(len(body1["articles"]), 2)
-        # Newest first: Dec 16 before Dec 15
+        # Newest first: Dec 16 before Dec 15; RSS-first returns without DB row id.
+        self.assertIsNone(body1["articles"][0]["id"])
         self.assertEqual(body1["articles"][0]["link"], "https://example.com/2")
         self.assertEqual(body1["articles"][0]["published"], "2026-12-16T08:30:00Z")
-        self.assertEqual(body1["articles"][1]["link"], "https://example.com/1")
+        self.assertEqual(body1["articles"][0]["source"], "Mint")
+        self.assertEqual(body1["articles"][1]["link"], "https://example.com/1?utm_source=feed")
         self.assertEqual(body1["articles"][1]["published"], "2026-12-15T10:00:00Z")
 
-        # Repeat the exact same search; nothing new should be saved.
+        # Search does NOT eagerly insert RSS items into Supabase.
+        with self.TestingSessionLocal() as db:
+            self.assertEqual(db.query(Articles).count(), 0)
+
+        # Repeat search hits RSS cache without calling feedparser again.
         with patch(
             "main.feedparser.parse",
-            return_value=SimpleNamespace(entries=feed_entries, bozo=0),
+            side_effect=AssertionError("Should serve from RSS cache without re-fetching"),
         ):
             status2, body2 = call_asgi_get("/search", {"query": "India"})
 
         self.assertEqual(status2, 200)
-        self.assertEqual(body2["new_articles_saved"], 0)
+        self.assertTrue(body2["cached"])
         self.assertEqual(body2["total_articles"], 2)
 
-        with self.TestingSessionLocal() as db:
-            self.assertEqual(db.query(Articles).count(), 2)
-
     def test_existing_and_new_articles_combined_sorted_and_paginated(self):
-        # Seed pre-existing DB rows (one matching, one unrelated).
+        # Verify chronological sorting & pagination on RSS results (not alphabetical weekday)
+        # AND verify DB fallback when RSS fails with an empty cache.
         with self.TestingSessionLocal() as db:
-            db.add_all(
-                [
-                    Articles(
-                        title="Earlier India policy update",
-                        link="https://example.com/old-india",
-                        published="2026-12-10T12:00:00Z",
-                        content="Earlier coverage.",
-                    ),
-                    Articles(
-                        title="Unrelated space launch",
-                        link="https://example.com/space",
-                        published="2026-12-18T00:00:00Z",
-                        content="Rocket news.",
-                    ),
-                ]
+            db.add(
+                Articles(
+                    title="Earlier India policy update",
+                    link="https://example.com/old-india",
+                    published="2026-12-10T12:00:00Z",
+                    content="Earlier coverage.",
+                )
             )
             db.commit()
 
-        # Weekday names deliberately out of chronological order alphabetically:
-        # Fri (Dec 18) > Thu (Dec 17) > Sun (Dec 13) > Mon (Dec 14)? Wait:
-        # Dec 18 (Fri), Dec 17 (Thu), Dec 14 (Mon), Dec 13 (Sun) -> Thu/Fri/Sun/Mon
-        # ensures alphabetical weekday order would be completely wrong.
         feed_entries = [
             self._make_entry(
                 title="Sunday summit in India",
@@ -285,8 +310,7 @@ class SearchEndpointTests(unittest.TestCase):
             )
 
         self.assertEqual(status, 200)
-        self.assertEqual(page1["new_articles_saved"], 4)
-        self.assertEqual(page1["total_articles"], 5)
+        self.assertEqual(page1["total_articles"], 4)
         self.assertEqual(page1["skip"], 0)
         self.assertEqual(page1["limit"], 2)
         self.assertEqual(
@@ -294,39 +318,35 @@ class SearchEndpointTests(unittest.TestCase):
             ["https://example.com/fri", "https://example.com/thu"],
         )
 
-        # Page 2 (no new RSS entries)
         with patch(
             "main.feedparser.parse",
-            return_value=SimpleNamespace(entries=feed_entries, bozo=0),
+            side_effect=AssertionError("Page 2 should slice cached RSS feed"),
         ):
             status2, page2 = call_asgi_get(
                 "/search", {"query": "India", "skip": 2, "limit": 2}
             )
 
         self.assertEqual(status2, 200)
-        self.assertEqual(page2["new_articles_saved"], 0)
-        self.assertEqual(page2["total_articles"], 5)
-        self.assertEqual(page2["skip"], 2)
-        self.assertEqual(page2["limit"], 2)
+        self.assertEqual(page2["total_articles"], 4)
         self.assertEqual(
             [a["link"] for a in page2["articles"]],
             ["https://example.com/mon", "https://example.com/sun"],
         )
 
-        # Page 3 (final 1 item)
+        # Cold cache + RSS failure falls back cleanly to stored DB articles
+        _rss_feed_cache.clear()
         with patch(
             "main.feedparser.parse",
-            return_value=SimpleNamespace(entries=feed_entries, bozo=0),
+            return_value=SimpleNamespace(entries=[], bozo=1, bozo_exception=TimeoutError("down")),
         ):
-            status3, page3 = call_asgi_get(
-                "/search", {"query": "India", "skip": 4, "limit": 2}
+            status_fb, fallback_body = call_asgi_get(
+                "/search", {"query": "India", "skip": 0, "limit": 2}
             )
-
-        self.assertEqual(status3, 200)
-        self.assertEqual(page3["total_articles"], 5)
+        self.assertEqual(status_fb, 200)
+        self.assertTrue(fallback_body["stale"])
+        self.assertEqual(fallback_body["total_articles"], 1)
         self.assertEqual(
-            [a["link"] for a in page3["articles"]],
-            ["https://example.com/old-india"],
+            fallback_body["articles"][0]["link"], "https://example.com/old-india"
         )
 
     def test_pagination_and_query_validation_errors(self):
@@ -419,10 +439,9 @@ class SearchEndpointTests(unittest.TestCase):
             body["articles"][0]["img_url"], "https://cdn.example.com/highway.jpg"
         )
         self.assertIsNone(body["articles"][1]["img_url"])
-
+        # RSS-first search does not write rows to Supabase before user click
         with self.TestingSessionLocal() as db:
-            saved = db.query(Articles).filter(Articles.link == "https://example.com/img-1").one()
-            self.assertEqual(saved.img_url, "https://cdn.example.com/highway.jpg")
+            self.assertEqual(db.query(Articles).count(), 0)
 
     def test_og_metadata_priority_relative_urls_and_malformed_html(self):
         # 1. og:image > twitter:image > twitter:image:src
@@ -678,30 +697,25 @@ class SearchEndpointTests(unittest.TestCase):
             body["articles"][0]["img_url"],
             "https://cdn.publisher.example.com/rss.jpg",
         )
-        # Missing images were enriched in BackgroundTasks (non-blocking)
+        # Missing images were enriched in BackgroundTasks into _rss_image_cache (without eager DB insert)
         self.assertNotIn("https://publisher.example.com/with-rss-img", fetched_urls)
         self.assertIn("https://publisher.example.com/needs-og", fetched_urls)
         self.assertIn("https://publisher.example.com/offpage-og", fetched_urls)
 
+        self.assertEqual(
+            _rss_image_cache.get_many(["https://publisher.example.com/needs-og"]).get(
+                "https://publisher.example.com/needs-og"
+            ),
+            "https://publisher.example.com/assets/og-hero.jpg",
+        )
+        self.assertEqual(
+            _rss_image_cache.get_many(["https://publisher.example.com/offpage-og"]).get(
+                "https://publisher.example.com/offpage-og"
+            ),
+            "https://cdn.publisher.example.com/offpage.jpg",
+        )
         with self.TestingSessionLocal() as db:
-            needs_og_row = (
-                db.query(Articles)
-                .filter(Articles.link == "https://publisher.example.com/needs-og")
-                .one()
-            )
-            self.assertEqual(
-                needs_og_row.img_url,
-                "https://publisher.example.com/assets/og-hero.jpg",
-            )
-            offpage_row = (
-                db.query(Articles)
-                .filter(Articles.link == "https://publisher.example.com/offpage-og")
-                .one()
-            )
-            self.assertEqual(
-                offpage_row.img_url,
-                "https://cdn.publisher.example.com/offpage.jpg",
-            )
+            self.assertEqual(db.query(Articles).count(), 0)
 
         # Repeat the search: RSS cache hits (feedparser not called), articles with
         # img_url are returned immediately and NOT re-fetched, and timeout URL is cached.
@@ -850,12 +864,26 @@ class SearchEndpointTests(unittest.TestCase):
         self.assertIn("DESC NULLS LAST", sql_str)
 
     def test_database_error_rolls_back_and_returns_500(self):
+        class BrokenSession:
+            def get_bind(self):
+                return SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
+
+            def query(self, *args, **kwargs):
+                raise OperationalError("stmt", {}, Exception("db down"))
+
+            def rollback(self):
+                pass
+
+            def close(self):
+                pass
+
+        def override_broken_db():
+            yield BrokenSession()
+
+        app.dependency_overrides[get_db] = override_broken_db
         with patch(
             "main.feedparser.parse",
-            return_value=SimpleNamespace(entries=[], bozo=0),
-        ), patch(
-            "main._save_new_articles",
-            side_effect=OperationalError("stmt", {}, Exception("db down")),
+            return_value=SimpleNamespace(entries=[], bozo=1, bozo_exception=TimeoutError("rss down")),
         ):
             status, body = call_asgi_get("/search", {"query": "India"})
 
@@ -863,22 +891,27 @@ class SearchEndpointTests(unittest.TestCase):
         self.assertIn("Database error", body["detail"])
 
     def test_integrity_error_recovery_via_savepoints(self):
-        # Simulate a concurrent insert race: pre-check misses 'a', batch commit hits
-        # IntegrityError, and savepoint fallback skips 'a' while saving 'b'.
-        feed_entries = [
-            self._make_entry(
-                title="India article A",
-                link="https://example.com/a",
-                published="Tue, 15 Dec 2026 10:00:00 GMT",
-                summary="Summary A",
-            ),
-            self._make_entry(
-                title="India article B",
-                link="https://example.com/b",
-                published="Wed, 16 Dec 2026 10:00:00 GMT",
-                summary="Summary B",
-            ),
+        # On-demand analysis storage recovers cleanly from a concurrent insert race
+        # on the unique Articles.link constraint without duplicating rows.
+        _, signup_body = call_asgi_request(
+            "POST",
+            "/auth/signup",
+            body={
+                "name": "Race Tester",
+                "email": "race@example.com",
+                "password": "password123",
+            },
+        )
+        auth_header = [
+            (b"authorization", f"Bearer {signup_body['access_token']}".encode("utf-8"))
         ]
+        call_asgi_request(
+            "PUT",
+            "/auth/api-key",
+            body={"google_api_key": "AIzaSyRaceTestKey12345"},
+            headers=auth_header,
+        )
+
         with self.TestingSessionLocal() as db:
             db.add(
                 Articles(
@@ -902,10 +935,10 @@ class SearchEndpointTests(unittest.TestCase):
 
             def query(self, *entities, **kwargs):
                 q = self._db.query(*entities, **kwargs)
-                if self._skip_existing_check and entities == (Articles.link,):
+                if self._skip_existing_check and entities == (Articles,):
                     self._skip_existing_check = False
                     return SimpleNamespace(
-                        filter=lambda *a, **kw: SimpleNamespace(all=lambda: [])
+                        filter=lambda *a, **kw: SimpleNamespace(first=lambda: None)
                     )
                 return q
 
@@ -921,19 +954,65 @@ class SearchEndpointTests(unittest.TestCase):
 
         app.dependency_overrides[get_db] = override_racing_db
 
-        with patch(
-            "main.feedparser.parse",
-            return_value=SimpleNamespace(entries=feed_entries, bozo=0),
-        ):
-            status, body = call_asgi_get("/search", {"query": "India"})
+        class FakeGeminiResp:
+            def __enter__(self):
+                return self
 
-        self.assertEqual(status, 200)
-        self.assertEqual(body["new_articles_saved"], 1)
-        self.assertEqual(body["total_articles"], 2)
-        self.assertEqual(
-            [a["link"] for a in body["articles"]],
-            ["https://example.com/b", "https://example.com/a"],
-        )
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, _n=-1):
+                return json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "text": json.dumps(
+                                                {
+                                                    "summary": "Summary.",
+                                                    "bias_leaning": "Center",
+                                                    "bias_leaning_score": 0,
+                                                    "bias_score": 15,
+                                                    "bias_explanation": "Neutral.",
+                                                    "key_indicators": ["Balanced"],
+                                                }
+                                            )
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+        with (
+            patch(
+                "main.fetch_article_text_for_analysis",
+                return_value=("Summary A", "rss_snippet"),
+            ),
+            patch("ai_analyzer.urllib.request.urlopen", return_value=FakeGeminiResp()),
+        ):
+            status, body = call_asgi_request(
+                "POST",
+                "/articles/analyze",
+                body={
+                    "title": "India article A",
+                    "link": "https://example.com/a",
+                    "published": "2026-12-15T10:00:00Z",
+                    "content": "Summary A",
+                },
+                headers=auth_header,
+            )
+
+        self.assertEqual(status, 202)
+        self.assertEqual(body["status"], "pending")
+        with self.TestingSessionLocal() as db:
+            self.assertEqual(
+                db.query(Articles).filter(Articles.link == "https://example.com/a").count(),
+                1,
+            )
 
     def test_analyze_article_endpoint_gemini_and_db_caching(self):
         with self.TestingSessionLocal() as db:
@@ -1058,15 +1137,23 @@ class SearchEndpointTests(unittest.TestCase):
                 "POST", f"/articles/{article_id}/analyze", headers=auth_header
             )
 
-        self.assertEqual(status1, 200)
+        self.assertEqual(status1, 202)
+        self.assertEqual(body1["status"], "pending")
         self.assertFalse(body1["cached"])
-        self.assertEqual(body1["analysis_source"], "full_article")
-        self.assertEqual(body1["bias_leaning"], "Center")
-        self.assertEqual(body1["bias_leaning_score"], 5)
-        self.assertEqual(body1["bias_score"], 18)
         self.assertEqual(len(gemini_calls), 1)
 
-        # Second call with user's key returns DB-cached result without calling Gemini again
+        # Poll GET /articles/{id}/analysis to retrieve completed background result
+        poll_status, poll_body = call_asgi_request(
+            "GET", f"/articles/{article_id}/analysis", headers=auth_header
+        )
+        self.assertEqual(poll_status, 200)
+        self.assertEqual(poll_body["status"], "completed")
+        self.assertEqual(poll_body["analysis_source"], "full_article")
+        self.assertEqual(poll_body["bias_leaning"], "Center")
+        self.assertEqual(poll_body["bias_leaning_score"], 5)
+        self.assertEqual(poll_body["bias_score"], 18)
+
+        # Second POST returns DB-cached completed result immediately (200) without calling Gemini again
         with patch(
             "ai_analyzer.urllib.request.urlopen",
             side_effect=AssertionError("Should not call Gemini when cached"),
@@ -1076,8 +1163,9 @@ class SearchEndpointTests(unittest.TestCase):
             )
 
         self.assertEqual(status2, 200)
+        self.assertEqual(body2["status"], "completed")
         self.assertTrue(body2["cached"])
-        self.assertEqual(body2["summary"], body1["summary"])
+        self.assertEqual(body2["summary"], poll_body["summary"])
 
         with self.TestingSessionLocal() as db:
             self.assertEqual(
@@ -1119,54 +1207,132 @@ class SearchEndpointTests(unittest.TestCase):
         status_bad, _ = call_asgi_get("/articles/images", {"ids": "abc"})
         self.assertEqual(status_bad, 422)
 
+        # Also supports link-based lookup for unsaved RSS cards via _rss_image_cache
+        _rss_image_cache.set_many({"https://example.com/rss-only": "https://cdn.example.com/rss-only.jpg"})
+        status_links, body_links = call_asgi_get(
+            "/articles/images", {"links": "https://example.com/rss-only"}
+        )
+        self.assertEqual(status_links, 200)
+        self.assertEqual(
+            body_links["images_by_link"],
+            {"https://example.com/rss-only": "https://cdn.example.com/rss-only.jpg"},
+        )
+
     def test_backfill_prioritizes_head_links_within_20_limit(self):
-        # Older/off-page articles inserted first (lowest IDs), visible page link inserted last
-        links_in_db_order = [
+        links = ["https://publisher.example.com/page1-visible"] + [
             f"https://publisher.example.com/offpage-{i}" for i in range(25)
         ]
-        visible_link = "https://publisher.example.com/page1-visible"
 
-        with self.TestingSessionLocal() as db:
-            for i, url in enumerate(links_in_db_order):
-                db.add(
-                    Articles(
-                        title=f"Offpage {i}",
-                        link=url,
-                        published="2026-12-15T08:00:00Z",
-                        content="Body",
-                        img_url=None,
-                    )
-                )
-            db.add(
-                Articles(
-                    title="Page 1 Visible",
-                    link=visible_link,
-                    published="2026-12-16T09:00:00Z",
-                    content="Body",
-                    img_url=None,
-                )
-            )
-            db.commit()
+        requested_batches: list[dict[str, str]] = []
 
-        requested_batches: list[dict[int, str]] = []
+        def fake_batch(url_by_link):
+            requested_batches.append(dict(url_by_link))
+            return {link: f"https://cdn.example.com/{i}.jpg" for i, link in enumerate(url_by_link)}
 
-        def fake_batch(url_by_id):
-            requested_batches.append(dict(url_by_id))
-            return {aid: f"https://cdn.example.com/{aid}.jpg" for aid in url_by_id}
-
-        prioritized_links = [visible_link, *links_in_db_order]
         with patch("main.fetch_opengraph_images_batch", side_effect=fake_batch):
-            _backfill_missing_images(self.TestingSessionLocal, prioritized_links)
+            _enrich_rss_images(self.TestingSessionLocal, links)
 
         self.assertEqual(len(requested_batches), 1)
         self.assertEqual(len(requested_batches[0]), 20)
-        self.assertIn(visible_link, requested_batches[0].values())
+        self.assertIn("https://publisher.example.com/page1-visible", requested_batches[0])
+
+    def test_homepage_rss_cache_swr_and_stale_on_error_without_db_writes(self):
+        initial_entries = [
+            self._make_entry(
+                title="Top Headline Old - BBC",
+                link="https://bbc.example.com/old",
+                published="Tue, 15 Dec 2026 08:00:00 GMT",
+                summary="Old top story.",
+            ),
+            self._make_entry(
+                title="Top Headline New - Reuters",
+                link="https://reuters.example.com/new",
+                published="Wed, 16 Dec 2026 10:00:00 GMT",
+                summary="New top story.",
+            ),
+        ]
+        refreshed_entries = [
+            self._make_entry(
+                title="Refreshed Headline - AP",
+                link="https://ap.example.com/fresh",
+                published="Thu, 17 Dec 2026 09:00:00 GMT",
+                summary="Fresh breaking story.",
+            )
+        ]
+
+        parse_calls = 0
+
+        def fake_parse_initial(_url):
+            nonlocal parse_calls
+            parse_calls += 1
+            return SimpleNamespace(entries=initial_entries, bozo=0)
+
+        with patch("main.feedparser.parse", side_effect=fake_parse_initial):
+            s1, b1 = call_asgi_get("/homepage", {"skip": 0, "limit": 1})
+
+        self.assertEqual(s1, 200)
+        self.assertEqual(b1["total_articles"], 2)
+        self.assertEqual(b1["articles"][0]["link"], "https://reuters.example.com/new")
+        self.assertIsNone(b1["articles"][0]["id"])
+        self.assertFalse(b1["cached"])
+        self.assertEqual(parse_calls, 1)
+
+        # Homepage must NOT write RSS articles to Supabase
+        with self.TestingSessionLocal() as db:
+            self.assertEqual(db.query(Articles).count(), 0)
+
+        # Second request hits cache without calling feedparser
+        with patch("main.feedparser.parse", side_effect=AssertionError("Should hit cache")):
+            s2, b2 = call_asgi_get("/homepage", {"skip": 1, "limit": 1})
+        self.assertEqual(s2, 200)
+        self.assertTrue(b2["cached"])
+        self.assertEqual(b2["articles"][0]["link"], "https://bbc.example.com/old")
+
+        # Expire TTL -> SWR serves existing cache while refreshing in BackgroundTasks
+        with _rss_feed_cache._lock:
+            _rss_feed_cache._entries[_HOMEPAGE_CACHE_KEY].fetched_at -= 600.0
+
+        with patch(
+            "main.feedparser.parse",
+            return_value=SimpleNamespace(entries=refreshed_entries, bozo=0),
+        ):
+            s3, b3 = call_asgi_get("/homepage", {"skip": 0, "limit": 15})
+        self.assertEqual(s3, 200)
+        self.assertTrue(b3["stale"])
+        self.assertEqual(b3["articles"][0]["link"], "https://reuters.example.com/new")
+
+        # Next request serves refreshed feed
+        with patch("main.feedparser.parse", side_effect=AssertionError("Refreshed cache is fresh")):
+            s4, b4 = call_asgi_get("/homepage", {"skip": 0, "limit": 15})
+        self.assertEqual(s4, 200)
+        self.assertFalse(b4["stale"])
+        self.assertEqual(b4["articles"][0]["link"], "https://ap.example.com/fresh")
+
+        # Expire TTL again and fail RSS refresh -> retains last valid cache instead of empty
+        with _rss_feed_cache._lock:
+            _rss_feed_cache._entries[_HOMEPAGE_CACHE_KEY].fetched_at -= 600.0
+
+        with patch(
+            "main.feedparser.parse",
+            return_value=SimpleNamespace(entries=[], bozo=1, bozo_exception=TimeoutError("network down")),
+        ):
+            s5, b5 = call_asgi_get("/homepage", {"skip": 0, "limit": 15})
+            s6, b6 = call_asgi_get("/homepage", {"skip": 0, "limit": 15})
+        self.assertEqual(s5, 200)
+        self.assertEqual(s6, 200)
+        self.assertEqual(b6["articles"][0]["link"], "https://ap.example.com/fresh")
 
 
 class AuthAndApiKeyTests(unittest.TestCase):
     def setUp(self):
         _fetched_html_cache.clear()
         _article_text_cache.clear()
+        _rss_image_cache.clear()
+        _rss_query_cache.clear()
+        _active_analysis_jobs.clear()
+        _active_comparison_jobs.clear()
+        _active_fact_check_jobs.clear()
+        _ensured_fact_check_binds.clear()
         _gemini_thread_local.conn = None
         reset_rate_limits()
         self.engine = create_engine(
@@ -1442,12 +1608,194 @@ class AuthAndApiKeyTests(unittest.TestCase):
                 headers=auth_header,
             )
 
-        self.assertEqual(auth_status, 200)
+        self.assertEqual(auth_status, 202)
+        self.assertEqual(analysis_body["status"], "pending")
         self.assertEqual(
             captured_headers.get("x-goog-api-key"), "AIzaSyCustomUserKey9876"
         )
-        self.assertEqual(analysis_body["bias_leaning"], "Center")
-        self.assertEqual(analysis_body["bias_score"], 22)
+        poll_status, poll_body = call_asgi_request(
+            "GET", f"/articles/{article_id}/analysis", headers=auth_header
+        )
+        self.assertEqual(poll_status, 200)
+        self.assertEqual(poll_body["status"], "completed")
+        self.assertEqual(poll_body["bias_leaning"], "Center")
+        self.assertEqual(poll_body["bias_score"], 22)
+
+        # Authenticated user without an API key CAN access already-completed cached analysis
+        cached_keyless_status, cached_keyless_body = call_asgi_request(
+            "POST", f"/articles/{article_id}/analyze", headers=keyless_header
+        )
+        self.assertEqual(cached_keyless_status, 200)
+        self.assertEqual(cached_keyless_body["status"], "completed")
+        self.assertTrue(cached_keyless_body["cached"])
+
+    def test_on_demand_storage_dedup_duplicate_job_prevention_and_failure_states(self):
+        _, signup_body = call_asgi_request(
+            "POST",
+            "/auth/signup",
+            body={
+                "name": "Async Tester",
+                "email": "async@example.com",
+                "password": "password123",
+            },
+        )
+        auth_header = [
+            (b"authorization", f"Bearer {signup_body['access_token']}".encode("utf-8"))
+        ]
+        call_asgi_request(
+            "PUT",
+            "/auth/api-key",
+            body={"google_api_key": "AIzaSyAsyncFlowKey1234"},
+            headers=auth_header,
+        )
+
+        # 1. Analyze an unsaved RSS article on demand (publisher blocked -> RSS fallback)
+        class FakeGeminiResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, _n=-1):
+                return json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "text": json.dumps(
+                                                {
+                                                    "summary": "Summary from RSS snippet.",
+                                                    "bias_leaning": "Center",
+                                                    "bias_leaning_score": 0,
+                                                    "bias_score": 20,
+                                                    "bias_explanation": "Limited snippet context.",
+                                                    "key_indicators": ["Short snippet"],
+                                                }
+                                            )
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+        with (
+            patch(
+                "main.fetch_article_text_for_analysis",
+                return_value=("Snippet fallback text", "rss_snippet"),
+            ),
+            patch("ai_analyzer.urllib.request.urlopen", return_value=FakeGeminiResp()),
+        ):
+            s1, b1 = call_asgi_request(
+                "POST",
+                "/articles/analyze",
+                body={
+                    "title": "Trade Talks Resume - Reuters",
+                    "link": "https://reuters.example.com/trade?utm_source=rss",
+                    "published": "2026-12-17T08:00:00Z",
+                    "content": "Ministers met in Geneva.",
+                },
+                headers=auth_header,
+            )
+        self.assertEqual(s1, 202)
+        article_id = b1["article_id"]
+
+        with self.TestingSessionLocal() as db:
+            self.assertEqual(db.query(Articles).count(), 1)
+
+        # 2. Clicking same article with different tracking params reuses DB row & completed analysis
+        with patch(
+            "ai_analyzer.urllib.request.urlopen",
+            side_effect=AssertionError("Should reuse completed analysis"),
+        ):
+            s2, b2 = call_asgi_request(
+                "POST",
+                "/articles/analyze",
+                body={
+                    "title": "Trade Talks Resume - Reuters",
+                    "link": "https://reuters.example.com/trade?utm_medium=web",
+                    "published": "2026-12-17T08:00:00Z",
+                    "content": "Ministers met in Geneva.",
+                },
+                headers=auth_header,
+            )
+        self.assertEqual(s2, 200)
+        self.assertEqual(b2["article_id"], article_id)
+        self.assertEqual(b2["status"], "completed")
+        self.assertTrue(b2["cached"])
+        self.assertEqual(b2["analysis_source"], "rss_snippet")
+        with self.TestingSessionLocal() as db:
+            self.assertEqual(db.query(Articles).count(), 1)
+
+        # 3. Pre-existing pending row prevents duplicate background job launch
+        with self.TestingSessionLocal() as db:
+            rec = (
+                db.query(ArticleAnalysis)
+                .filter(ArticleAnalysis.article_id == article_id)
+                .one()
+            )
+            rec.status = "pending"
+            rec.updated_at = datetime.now(timezone.utc)
+            db.commit()
+
+        with patch(
+            "main.BackgroundTasks.add_task",
+            side_effect=AssertionError("Must not enqueue duplicate pending job"),
+        ):
+            s3, b3 = call_asgi_request(
+                "POST",
+                "/articles/analyze",
+                body={
+                    "title": "Trade Talks Resume - Reuters",
+                    "link": "https://reuters.example.com/trade",
+                },
+                headers=auth_header,
+            )
+        self.assertEqual(s3, 202)
+        self.assertEqual(b3["status"], "pending")
+
+        # 4. Failed AI generation marks status='failed' with error_message
+        with self.TestingSessionLocal() as db:
+            rec = (
+                db.query(ArticleAnalysis)
+                .filter(ArticleAnalysis.article_id == article_id)
+                .one()
+            )
+            rec.status = "failed"
+            db.commit()
+
+        with (
+            patch(
+                "main.fetch_article_text_for_analysis",
+                return_value=("Snippet text", "rss_snippet"),
+            ),
+            patch(
+                "ai_analyzer.urllib.request.urlopen",
+                side_effect=RuntimeError("Gemini temporarily unavailable"),
+            ),
+        ):
+            s4, _ = call_asgi_request(
+                "POST",
+                "/articles/analyze",
+                body={
+                    "title": "Trade Talks Resume - Reuters",
+                    "link": "https://reuters.example.com/trade",
+                    "force": True,
+                },
+                headers=auth_header,
+            )
+        self.assertEqual(s4, 202)
+
+        s5, b5 = call_asgi_request(
+            "GET", f"/articles/{article_id}/analysis", headers=auth_header
+        )
+        self.assertEqual(s5, 200)
+        self.assertEqual(b5["status"], "failed")
+        self.assertIn("Failed to contact Gemini API", b5["error_message"])
 
     def test_security_encryption_headers_normalization_ratelimit_and_sqli(self):
         status, signup_body, headers = call_asgi_request_full(
@@ -1530,10 +1878,16 @@ class AuthAndApiKeyTests(unittest.TestCase):
             err_status, err_body = call_asgi_request(
                 "POST", f"/articles/{article_id}/analyze", headers=auth_header
             )
-        self.assertEqual(err_status, 400)
-        self.assertIn("API key not valid", err_body["detail"])
-        self.assertNotIn("AIzaSyEncryptedKey7788", err_body["detail"])
-        self.assertIn("[REDACTED_KEY]", err_body["detail"])
+        self.assertEqual(err_status, 202)
+        self.assertEqual(err_body["status"], "pending")
+        poll_status, poll_body = call_asgi_request(
+            "GET", f"/articles/{article_id}/analysis", headers=auth_header
+        )
+        self.assertEqual(poll_status, 200)
+        self.assertEqual(poll_body["status"], "failed")
+        self.assertIn("API key not valid", poll_body["error_message"])
+        self.assertNotIn("AIzaSyEncryptedKey7788", poll_body["error_message"])
+        self.assertIn("[REDACTED_KEY]", poll_body["error_message"])
 
         # SSRF blocks userinfo URLs and non-web ports
         self.assertFalse(is_valid_public_image_url("https://user:pass@example.com/a.jpg"))
@@ -1737,6 +2091,1479 @@ class AuthAndApiKeyTests(unittest.TestCase):
         self.assertEqual(img_url, "https://cdn.example.com/shared.jpg")
         self.assertEqual(shared_src, "full_article")
         self.assertIn("Detailed energy grid reporting", shared_txt)
+
+    def test_full_article_extraction_past_96kb_jsonld_itemprop_and_oc5_cache_reuse(self):
+        # 1. Large HTML (> 120 KB before <article>) + long sidebar before <article> should still extract <article>
+        padding = "<!-- " + ("x" * 1000) + " -->\n"
+        sidebar_noise = "<p>" + ("Sidebar summary link item text here. " * 25) + "</p>"
+        article_body = "Real investigative reporting paragraph inside article tag detailing budget talks. " * 5
+        large_html = (
+            f"<html><head><title>Test</title>{padding * 130}</head>"
+            f"<body><div class='sidebar'>{sidebar_noise}</div>"
+            f"<article><p>{article_body}</p></article></body></html>"
+        ).encode("utf-8")
+
+        class FakeLargeResp:
+            headers = {"Content-Type": "text/html; charset=utf-8"}
+
+            def geturl(self):
+                return "https://publisher.example.com/large-article"
+
+            def read(self, n=-1):
+                return large_html if n < 0 else large_html[:n]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        with (
+            patch(
+                "image_extractor.socket.getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            ),
+            patch("ai_analyzer.urllib.request.OpenerDirector.open", return_value=FakeLargeResp()),
+        ):
+            txt, src = fetch_article_text_for_analysis(
+                "https://publisher.example.com/large-article", "Budget Talks", "Short snippet"
+            )
+        self.assertEqual(src, "full_article")
+        self.assertIn("Real investigative reporting paragraph", txt)
+        self.assertNotIn("Sidebar summary link item", txt)
+
+        # 2. JSON-LD articleBody fallback when HTML has no <p> tags
+        jsonld_payload = json.dumps(
+            {
+                "@context": "https://schema.org",
+                "@type": "NewsArticle",
+                "articleBody": "Full JSON-LD articleBody text explaining the central bank policy shift in thorough detail. " * 4,
+            }
+        )
+        jsonld_html = (
+            f'<html><head><script type="application/ld+json">{jsonld_payload}</script></head>'
+            f"<body><div id='root'></div></body></html>"
+        ).encode("utf-8")
+
+        class FakeJsonLdResp:
+            headers = {"Content-Type": "text/html; charset=utf-8"}
+
+            def geturl(self):
+                return "https://publisher.example.com/jsonld-article"
+
+            def read(self, n=-1):
+                return jsonld_html if n < 0 else jsonld_html[:n]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        with (
+            patch(
+                "image_extractor.socket.getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            ),
+            patch("ai_analyzer.urllib.request.OpenerDirector.open", return_value=FakeJsonLdResp()),
+        ):
+            j_txt, j_src = fetch_article_text_for_analysis(
+                "https://publisher.example.com/jsonld-article", "Policy Shift", "Snippet"
+            )
+        self.assertEqual(j_src, "full_article")
+        self.assertIn("Full JSON-LD articleBody text", j_txt)
+
+        # 3. itemprop="articleBody" container fallback without <p> tags
+        itemprop_html = (
+            b'<html><body><div itemprop="articleBody">'
+            + (b"Trade negotiators agreed on customs procedures across three tariff tiers. " * 5)
+            + b"</div></body></html>"
+        )
+
+        class FakeItempropResp:
+            headers = {"Content-Type": "text/html; charset=utf-8"}
+
+            def geturl(self):
+                return "https://publisher.example.com/itemprop-article"
+
+            def read(self, n=-1):
+                return itemprop_html if n < 0 else itemprop_html[:n]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        with (
+            patch(
+                "image_extractor.socket.getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            ),
+            patch("ai_analyzer.urllib.request.OpenerDirector.open", return_value=FakeItempropResp()),
+        ):
+            ip_txt, ip_src = fetch_article_text_for_analysis(
+                "https://publisher.example.com/itemprop-article", "Customs", "Snippet"
+            )
+        self.assertEqual(ip_src, "full_article")
+        self.assertIn("Trade negotiators agreed", ip_txt)
+
+        # 4. Canonical Google News ?oc=5 cache alignment between image fetch and analysis
+        gnews_raw = "https://news.google.com/rss/articles/CBMiTestOc5Key123?oc=5"
+        gnews_canonical = "https://news.google.com/rss/articles/CBMiTestOc5Key123"
+        gnews_http_calls = 0
+
+        class FakePubFromGnewsResp:
+            headers = {"Content-Type": "text/html; charset=utf-8"}
+
+            def geturl(self):
+                return "https://publisher.example.com/gnews-story"
+
+            def read(self, n=-1):
+                data = (
+                    b'<html><head><meta property="og:image" content="https://cdn.example.com/g.jpg" /></head>'
+                    b"<body><article><p>"
+                    + (b"Correspondents reported steady infrastructure investment in rail corridors. " * 5)
+                    + b"</p></article></body></html>"
+                )
+                return data if n < 0 else data[:n]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def fake_gnews_pub_open(_self, _req, timeout=None):
+            nonlocal gnews_http_calls
+            gnews_http_calls += 1
+            return FakePubFromGnewsResp()
+
+        with (
+            patch(
+                "image_extractor.socket.getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            ),
+            patch("image_extractor.resolve_google_news_url", return_value="https://publisher.example.com/gnews-story"),
+            patch("image_extractor.urllib.request.OpenerDirector.open", new=fake_gnews_pub_open),
+        ):
+            g_img = fetch_opengraph_image(gnews_raw)
+            g_txt, g_src = fetch_article_text_for_analysis(gnews_canonical, "Rail", "Snippet")
+
+        self.assertEqual(g_img, "https://cdn.example.com/g.jpg")
+        self.assertEqual(gnews_http_calls, 1)
+        self.assertEqual(g_src, "full_article")
+        self.assertIn("steady infrastructure investment", g_txt)
+
+    def test_non_political_news_omits_leaning_while_keeping_bias_meter(self):
+        with self.TestingSessionLocal() as db:
+            db.add(
+                User(
+                    name="Reader",
+                    email="nonpol@example.com",
+                    password_hash="not-used",
+                    google_api_key=encrypt_api_key("AIzaSyUserNonPolKey1234567890"),
+                )
+            )
+            db.commit()
+            user = db.query(User).filter(User.email == "nonpol@example.com").one()
+            token = create_access_token(user.id, user.email)
+
+        headers = [(b"authorization", f"Bearer {token}".encode("utf-8"))]
+
+        class FakeGeneralNewsGeminiResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, _n=-1):
+                return json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "text": json.dumps(
+                                                {
+                                                    "summary": "Astronomers detected water vapor on a distant exoplanet.",
+                                                    "is_political": False,
+                                                    "bias_leaning": "Center",
+                                                    "bias_leaning_score": 0,
+                                                    "bias_score": 12,
+                                                    "bias_explanation": "Straight scientific reporting with peer-reviewed sources.",
+                                                    "key_indicators": ["Direct observation", "Measured tone"],
+                                                }
+                                            )
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+        with (
+            patch(
+                "main.fetch_article_text_for_analysis",
+                return_value=("Astronomers detected water vapor on an exoplanet.", "full_article"),
+            ),
+            patch("ai_analyzer.urllib.request.urlopen", return_value=FakeGeneralNewsGeminiResp()),
+        ):
+            status_code, body = call_asgi_request(
+                "POST",
+                "/articles/analyze",
+                body={
+                    "title": "Water Vapor Spotted on Exoplanet - Science Daily",
+                    "link": "https://science.example.com/exoplanet",
+                    "published": "2026-12-17T09:00:00Z",
+                    "content": "Telescope observations confirmed atmospheric water.",
+                },
+                headers=headers,
+            )
+
+        self.assertEqual(status_code, 202)
+        poll_status, poll_body = call_asgi_request(
+            "GET", f"/articles/{body['article_id']}/analysis", headers=headers
+        )
+        self.assertEqual(poll_status, 200)
+        self.assertEqual(poll_body["status"], "completed")
+        self.assertFalse(poll_body["is_political"])
+        self.assertIsNone(poll_body["bias_leaning"])
+        self.assertIsNone(poll_body["bias_leaning_score"])
+        self.assertEqual(poll_body["bias_score"], 12)
+        self.assertIn("scientific reporting", poll_body["bias_explanation"].lower())
+
+    def test_articles_images_lookup_matches_canonical_db_link_without_downloading_files(self):
+        with self.TestingSessionLocal() as db:
+            db.add(
+                Articles(
+                    title="Canonical Image Story",
+                    link="https://publisher.example.com/story",
+                    published="2026-12-17T11:00:00+00:00",
+                    content="Summary",
+                    img_url="https://cdn.example.com/story-photo.jpg",
+                )
+            )
+            db.commit()
+
+        raw_link = "https://publisher.example.com/story?utm_source=google_news"
+        status_code, body = call_asgi_request(
+            "GET",
+            "/articles/images",
+            params=[("links", raw_link)],
+        )
+        self.assertEqual(status_code, 200)
+        self.assertEqual(
+            body["images_by_link"].get(raw_link),
+            "https://cdn.example.com/story-photo.jpg",
+        )
+
+    def test_webpage_img_fallback_skips_chrome_noise_and_extracts_article_photo(self):
+        html_with_body_img = """
+        <html>
+          <head><title>Story</title></head>
+          <body>
+            <header><img src="/assets/site-hero-banner.jpg" /></header>
+            <nav><img src="https://cdn.example.com/nav-menu-icon.png" /></nav>
+            <article>
+              <img src="/pixel.png" width="1" height="1" />
+              <img src="/assets/logo.png" />
+              <img src="/icons/badge.svg" />
+              <picture>
+                <source data-srcset="/media/lead-photo-800.jpg 800w, /media/lead-photo-400.jpg 400w" />
+                <img data-src="/media/lead-photo-fallback.jpg" alt="Lead" />
+              </picture>
+            </article>
+          </body>
+        </html>
+        """
+        self.assertEqual(
+            extract_metadata_image_from_html(
+                html_with_body_img, "https://news.example.com/world/story-1"
+            ),
+            "https://news.example.com/media/lead-photo-800.jpg",
+        )
+
+        # link rel=image_src and og:image:secure_url support
+        html_link_src = """
+        <html><head>
+          <link rel="image_src" href="/uploads/cover.jpg" />
+        </head></html>
+        """
+        self.assertEqual(
+            extract_metadata_image_from_html(
+                html_link_src, "https://news.example.com/story-2"
+            ),
+            "https://news.example.com/uploads/cover.jpg",
+        )
+
+    def test_periodic_rss_refresh_publishes_immediately_streams_images_and_dedups(self):
+        # 1. Cold startup / periodic refresh publishes RSS items before image extraction finishes,
+        # streams incremental results into _rss_image_cache + _rss_feed_cache, preserves older cache on error,
+        # and prevents duplicate extraction across canonical URLs.
+        fast_link = "https://fast.example.com/story?utm_source=rss"
+        slow_link = "https://slow.example.com/story?utm_medium=web"
+        fail_link = "https://fail.example.com/story"
+        entries = [
+            SimpleNamespace(
+                title="Fast Story",
+                link=fast_link,
+                published="Thu, 17 Dec 2026 10:00:00 GMT",
+                summary="Fast summary",
+            ),
+            SimpleNamespace(
+                title="Slow Story",
+                link=slow_link,
+                published="Thu, 17 Dec 2026 09:00:00 GMT",
+                summary="Slow summary",
+            ),
+            SimpleNamespace(
+                title="Fail Story",
+                link=fail_link,
+                published="Thu, 17 Dec 2026 08:00:00 GMT",
+                summary="Fail summary",
+            ),
+        ]
+
+        allow_slow_finish = threading.Event()
+        slow_started = threading.Event()
+        fast_done = threading.Event()
+        fetch_counts: dict[str, int] = {}
+        fetch_lock = threading.Lock()
+
+        def fake_single_fetch(url, timeout=None):
+            with fetch_lock:
+                fetch_counts[url] = fetch_counts.get(url, 0) + 1
+            if url == fast_link:
+                fast_done.set()
+                return "https://cdn.example.com/fast.jpg"
+            if url == slow_link:
+                slow_started.set()
+                allow_slow_finish.wait(timeout=3.0)
+                return "https://cdn.example.com/slow.jpg"
+            # Failed publisher is marked in negative cache
+            from image_extractor import _mark_negative_cache
+
+            _mark_negative_cache(url)
+            return None
+
+        submitted_futures = []
+        real_submit = _rss_image_executor.submit
+
+        def capture_submit(fn, *args, **kwargs):
+            fut = real_submit(fn, *args, **kwargs)
+            submitted_futures.append(fut)
+            return fut
+
+        with (
+            patch("main.feedparser.parse", return_value=SimpleNamespace(entries=entries, bozo=0)),
+            patch("image_extractor.fetch_opengraph_image", side_effect=fake_single_fetch),
+            patch("main._rss_image_executor.submit", side_effect=capture_submit),
+        ):
+            t0 = time.monotonic()
+            ok, _, _ = _refresh_rss_feed_sync(
+                _HOMEPAGE_CACHE_KEY,
+                "https://news.google.com/rss",
+                enrich_in_background=True,
+            )
+            elapsed = time.monotonic() - t0
+
+            self.assertTrue(ok)
+            # Refresh must not block waiting for slow_link (allow_slow_finish not even set yet!)
+            self.assertLess(elapsed, 0.5)
+
+            # RSS cache is immediately available while extraction runs
+            lookup = _rss_feed_cache.get(_HOMEPAGE_CACHE_KEY)
+            self.assertIsNotNone(lookup)
+            self.assertEqual(len(lookup.items), 3)
+
+            # Wait for fast & fail items to settle while slow item is still running
+            self.assertTrue(slow_started.wait(timeout=2.0))
+            self.assertTrue(fast_done.wait(timeout=2.0))
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                s_check, b_check = call_asgi_request(
+                    "GET",
+                    "/articles/images",
+                    params=[("links", fast_link), ("links", slow_link), ("links", fail_link)],
+                )
+                self.assertEqual(s_check, 200)
+                if (
+                    fast_link in b_check["images_by_link"]
+                    and fail_link in b_check["failed_links"]
+                ):
+                    break
+                time.sleep(0.02)
+
+            # Fast image arrived incrementally while slow_link is still in pending_links!
+            self.assertEqual(
+                b_check["images_by_link"].get(fast_link),
+                "https://cdn.example.com/fast.jpg",
+            )
+            self.assertIn(slow_link, b_check["pending_links"])
+            self.assertIn(fail_link, b_check["failed_links"])
+            self.assertNotIn(fail_link, b_check["images_by_link"])
+
+            # Duplicate canonical link claiming while slow_link is in-flight must not launch duplicate fetch
+            claimed_again = _rss_image_cache.try_claim_links(
+                ["https://slow.example.com/story?utm_campaign=dup"], limit=20
+            )
+            self.assertEqual(claimed_again, [])
+
+            # Subsequent /homepage serves already-enriched fast_link immediately without waiting
+            s_home, b_home = call_asgi_get("/homepage", {"skip": 0, "limit": 15})
+            self.assertEqual(s_home, 200)
+            by_title = {item["title"]: item for item in b_home["articles"]}
+            self.assertEqual(by_title["Fast Story"]["img_url"], "https://cdn.example.com/fast.jpg")
+            self.assertIsNone(by_title["Fail Story"]["img_url"])
+
+            # Now let slow publisher finish cleanly
+            allow_slow_finish.set()
+            for fut in submitted_futures:
+                fut.result(timeout=3.0)
+
+        # Slow image now cached by canonical URL and returned on subsequent /homepage & /articles/images
+        self.assertEqual(fetch_counts.get(slow_link), 1)
+        self.assertTrue(is_negatively_cached(fail_link))
+        canonical_slow_lookup = _rss_image_cache.get_many(["https://slow.example.com/story"])
+        self.assertEqual(
+            canonical_slow_lookup.get("https://slow.example.com/story"),
+            "https://cdn.example.com/slow.jpg",
+        )
+        s_home2, b_home2 = call_asgi_get("/homepage", {"skip": 0, "limit": 15})
+        self.assertEqual(s_home2, 200)
+        by_title2 = {item["title"]: item for item in b_home2["articles"]}
+        self.assertEqual(by_title2["Slow Story"]["img_url"], "https://cdn.example.com/slow.jpg")
+
+        # Subsequent RSS refresh failure preserves the valid enriched feed intact
+        with patch("main.feedparser.parse", side_effect=RuntimeError("rss down")):
+            ok_fail, _, _ = _refresh_rss_feed_sync(
+                _HOMEPAGE_CACHE_KEY,
+                "https://news.google.com/rss",
+                enrich_in_background=True,
+            )
+        self.assertFalse(ok_fail)
+        preserved = _rss_feed_cache.get(_HOMEPAGE_CACHE_KEY)
+        self.assertIsNotNone(preserved)
+        self.assertEqual(len(preserved.items), 3)
+
+    def test_cross_publisher_discovery_filtering_syndication_and_temporal_relevance(self):
+        source_title = "PM Modi Meets Giorgia Meloni in Brussels for EU Summit - NDTV"
+        source_link = "https://www.ndtv.com/world-news/modi-meloni-brussels-123"
+        source_published = "2026-12-17T10:00:00Z"
+        source_content = "Prime Minister Narendra Modi met Italian PM Giorgia Meloni in Brussels during trade talks."
+
+        queries = build_event_search_queries(source_title, source_content)
+        self.assertTrue(queries)
+
+        candidates = [
+            # Self URL (with tracking param) -> excluded
+            {
+                "title": source_title,
+                "link": f"{source_link}?utm_source=rss",
+                "published": "2026-12-17T10:00:00Z",
+                "content": source_content,
+                "source": "NDTV",
+            },
+            # Valid different publisher 1
+            {
+                "title": "Modi and Meloni hold bilateral talks in Brussels - Reuters",
+                "link": "https://reuters.com/world/modi-meloni-brussels",
+                "published": "2026-12-17T11:30:00Z",
+                "content": "Indian Prime Minister Modi and Italy PM Meloni discussed clean energy in Brussels.",
+                "source": "Reuters",
+            },
+            # Syndicated near-identical headline from another outlet -> excluded
+            {
+                "title": "Modi and Meloni hold bilateral talks in Brussels - Moneycontrol",
+                "link": "https://moneycontrol.com/news/modi-meloni-brussels",
+                "published": "2026-12-17T12:00:00Z",
+                "content": "Indian Prime Minister Modi and Italy PM Meloni discussed clean energy in Brussels.",
+                "source": "Moneycontrol",
+            },
+            # Valid different publisher 2
+            {
+                "title": "Brussels Summit: India, Italy PMs review trade ties - The Hindu",
+                "link": "https://thehindu.com/news/international/modi-meloni-brussels-summit",
+                "published": "2026-12-17T13:00:00Z",
+                "content": "Modi met Meloni on the sidelines of the Brussels summit focusing on defense ties.",
+                "source": "The Hindu",
+            },
+            # Valid different publisher 3
+            {
+                "title": "Meloni welcomes Modi in Brussels as EU talks open - BBC",
+                "link": "https://bbc.com/news/world-asia-india-meloni-modi",
+                "published": "2026-12-17T14:00:00Z",
+                "content": "Meloni and Modi met in Brussels to push AI and manufacturing cooperation.",
+                "source": "BBC",
+            },
+            # Duplicate same publisher (Reuters lower-scored second angle) -> excluded
+            {
+                "title": "Modi and Meloni meet on European sidelines - Reuters",
+                "link": "https://reuters.com/world/brussels-delegates-modi-meloni",
+                "published": "2026-12-17T15:00:00Z",
+                "content": "Coverage on Modi and Meloni meeting.",
+                "source": "Reuters",
+            },
+            # Broad keyword match ("Brussels") for unrelated event -> excluded
+            {
+                "title": "EU Parliament passes new Brussels agricultural subsidy bill - Politico",
+                "link": "https://politico.eu/article/brussels-farm-subsidies",
+                "published": "2026-12-17T14:30:00Z",
+                "content": "Lawmakers debated farming budgets and dairy quotas in Brussels.",
+                "source": "Politico",
+            },
+            # Stale old article (> 10 days apart) -> excluded
+            {
+                "title": "Modi met Meloni in Brussels during previous visit - AP",
+                "link": "https://apnews.com/article/old-modi-meloni-brussels",
+                "published": "2026-11-01T10:00:00Z",
+                "content": "Archive story about Modi and Meloni in Brussels.",
+                "source": "AP",
+            },
+        ]
+
+        selected = discover_related_articles(
+            source_title=source_title,
+            source_link=source_link,
+            source_published=source_published,
+            source_content=source_content,
+            rss_search_fn=lambda _q: candidates,
+        )
+        selected_sources = [c["source"] for c in selected]
+        self.assertEqual(len(selected), 3)
+        self.assertEqual(set(selected_sources), {"Reuters", "The Hindu", "BBC"})
+
+    def test_cross_publisher_comparison_lifecycle_caching_dedup_and_failures(self):
+        with self.TestingSessionLocal() as db:
+            u1 = User(
+                name="Alice",
+                email="alice-cmp@example.com",
+                password_hash="not-used",
+                google_api_key=encrypt_api_key("AIzaSyCompareUser1Key123456"),
+            )
+            u2 = User(
+                name="Bob",
+                email="bob-nokey@example.com",
+                password_hash="not-used",
+                google_api_key=None,
+            )
+            db.add(u1)
+            db.add(u2)
+            db.commit()
+            db.refresh(u1)
+            db.refresh(u2)
+            token1 = create_access_token(u1.id, u1.email)
+            token2 = create_access_token(u2.id, u2.email)
+
+        h1 = [(b"authorization", f"Bearer {token1}".encode("utf-8"))]
+        h2 = [(b"authorization", f"Bearer {token2}".encode("utf-8"))]
+
+        # 1. Valid multi-publisher discovery + Gemini comparison -> cached & reused without storing RSS candidates
+        entries = [
+            SimpleNamespace(
+                title="Parliament approves carbon tax bill - Reuters",
+                link="https://reuters.example.com/carbon-tax",
+                published="Thu, 17 Dec 2026 11:00:00 GMT",
+                summary="Parliament passed the carbon tax bill by 210-185.",
+                source=SimpleNamespace(title="Reuters"),
+            ),
+            SimpleNamespace(
+                title="Lawmakers clash over new carbon tax hike - BBC",
+                link="https://bbc.example.com/carbon-tax",
+                published="Thu, 17 Dec 2026 12:00:00 GMT",
+                summary="Opposition lawmakers warned the carbon tax could raise fuel costs.",
+                source=SimpleNamespace(title="BBC"),
+            ),
+        ]
+
+        def fake_fetch_text(url, title, content):
+            if "reuters" in (url or ""):
+                return ("Full Reuters report: Parliament approved the carbon tax 210-185.", "full_article")
+            if "bbc" in (url or ""):
+                return (f"{title}\nOpposition lawmakers warned fuel costs may rise.", "rss_snippet")
+            return ("Primary source: Parliament passed the carbon tax bill today.", "full_article")
+
+        class FakeGeminiCompareResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, _n=-1):
+                return json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "text": json.dumps(
+                                                {
+                                                    "article_summaries": [
+                                                        {
+                                                            "article_index": 1,
+                                                            "publisher": "Reuters",
+                                                            "summary": "Reuters reported the 210-185 parliamentary vote approving the carbon tax.",
+                                                            "observations": "Focuses on legislative vote breakdown.",
+                                                        },
+                                                        {
+                                                            "article_index": 2,
+                                                            "publisher": "BBC",
+                                                            "summary": "BBC highlighted opposition warnings about consumer fuel prices.",
+                                                            "observations": "Emphasizes household cost concerns.",
+                                                        },
+                                                    ],
+                                                    "common_facts": [
+                                                        {
+                                                            "fact": "Parliament passed the carbon tax legislation.",
+                                                            "cited_publishers": ["Reuters", "BBC"],
+                                                        }
+                                                    ],
+                                                    "coverage_differences": [
+                                                        {
+                                                            "publisher": "BBC",
+                                                            "emphasis": "Consumer impact",
+                                                            "detail": "Centered opposition criticism regarding fuel prices.",
+                                                        }
+                                                    ],
+                                                    "conflicting_claims": [
+                                                        {
+                                                            "topic": "Projected household fuel price impact",
+                                                            "claims": [
+                                                                {
+                                                                    "publisher": "Reuters",
+                                                                    "claim": "Sponsoring ministry projected minimal net cost after rebates.",
+                                                                },
+                                                                {
+                                                                    "publisher": "BBC",
+                                                                    "claim": "Opposition groups projected higher retail fuel costs.",
+                                                                },
+                                                            ],
+                                                            "resolution_note": "Projections depend on rebate implementation assumptions.",
+                                                        }
+                                                    ],
+                                                    "headline_framing": {
+                                                        "summary": "Headlines vary between procedural reporting and political conflict framing.",
+                                                        "comparisons": [
+                                                            {
+                                                                "publisher": "Reuters",
+                                                                "headline": "Parliament approves carbon tax bill",
+                                                                "wording_and_tone": "Procedural and neutral.",
+                                                            },
+                                                            {
+                                                                "publisher": "BBC",
+                                                                "headline": "Lawmakers clash over new carbon tax hike",
+                                                                "wording_and_tone": "Conflict-oriented wording ('clash', 'hike').",
+                                                            },
+                                                        ],
+                                                    },
+                                                    "missing_context": [
+                                                        {
+                                                            "detail": "Exact 210-185 vote tally",
+                                                            "reported_by": ["Reuters"],
+                                                            "context_note": "Not included in the available BBC snippet.",
+                                                        }
+                                                    ],
+                                                    "overall_comparison": "Both outlets cover the carbon tax passage with differing emphasis.",
+                                                }
+                                            )
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+        with (
+            patch("main.feedparser.parse", return_value=SimpleNamespace(entries=entries, bozo=0)),
+            patch("comparison_engine.fetch_article_text_for_analysis", side_effect=fake_fetch_text),
+            patch("ai_analyzer.urllib.request.urlopen", return_value=FakeGeminiCompareResp()),
+        ):
+            s1, b1 = call_asgi_request(
+                "POST",
+                "/articles/compare",
+                body={
+                    "title": "Parliament passes carbon tax bill - AP",
+                    "link": "https://ap.example.com/carbon-tax",
+                    "published": "2026-12-17T10:30:00Z",
+                    "content": "Parliament passed the carbon tax bill.",
+                },
+                headers=h1,
+            )
+
+        self.assertEqual(s1, 202)
+        article_id = b1["article_id"]
+
+        # Candidate RSS articles must NOT be inserted into articles table
+        with self.TestingSessionLocal() as db:
+            self.assertEqual(db.query(Articles).count(), 1)
+
+        s_poll, b_poll = call_asgi_request("GET", f"/articles/{article_id}/comparison", headers=h1)
+        self.assertEqual(s_poll, 200)
+        self.assertEqual(b_poll["status"], "completed")
+        self.assertEqual(b_poll["source_context_mode"], "mixed")
+        self.assertEqual(len(b_poll["compared_articles"]), 2)
+        self.assertEqual(b_poll["common_facts"][0]["cited_publishers"], ["Reuters", "BBC"])
+        self.assertEqual(len(b_poll["conflicting_claims"]), 1)
+        self.assertTrue(b_poll["compared_urls_hash"])
+
+        # 2. Second user (even without API key) reuses cached comparison with 200 OK and zero Gemini calls
+        with patch(
+            "ai_analyzer.urllib.request.urlopen",
+            side_effect=AssertionError("Should reuse cached comparison"),
+        ):
+            s_cached, b_cached = call_asgi_request(
+                "POST",
+                f"/articles/{article_id}/compare",
+                headers=h2,
+            )
+        self.assertEqual(s_cached, 200)
+        self.assertTrue(b_cached["cached"])
+        self.assertEqual(b_cached["status"], "completed")
+
+        # 3. Simultaneous pending comparison prevents duplicate Gemini background jobs
+        with self.TestingSessionLocal() as db:
+            rec = db.query(ArticleComparison).filter(ArticleComparison.article_id == article_id).one()
+            rec.status = "pending"
+            rec.updated_at = datetime.now(timezone.utc)
+            db.commit()
+
+        with patch(
+            "ai_analyzer.urllib.request.urlopen",
+            side_effect=AssertionError("Should not launch duplicate comparison while pending"),
+        ):
+            s_pending, b_pending = call_asgi_request(
+                "POST",
+                f"/articles/{article_id}/compare",
+                headers=h1,
+            )
+        self.assertEqual(s_pending, 202)
+        self.assertEqual(b_pending["status"], "pending")
+
+        # 4. RSS discovery failure records graceful failed comparison status
+        _rss_query_cache.clear()
+        with (
+            patch("main.feedparser.parse", side_effect=RuntimeError("RSS network down")),
+            patch("comparison_engine.fetch_article_text_for_analysis", return_value=("Snippet", "rss_snippet")),
+        ):
+            s_fail, b_fail = call_asgi_request(
+                "POST",
+                "/articles/compare",
+                body={
+                    "title": "Trade agreement update - AP",
+                    "link": "https://ap.example.com/trade-fail",
+                    "published": "2026-12-17T10:00:00Z",
+                    "content": "Ministers met.",
+                },
+                headers=h1,
+            )
+        self.assertEqual(s_fail, 202)
+        _, poll_fail = call_asgi_request(
+            "GET", f"/articles/{b_fail['article_id']}/comparison", headers=h1
+        )
+        self.assertEqual(poll_fail["status"], "failed")
+        self.assertIn("RSS discovery failed", poll_fail["error_message"])
+
+        # 5. Gemini generation failure records failed status without breaking existing article analysis
+        _rss_query_cache.clear()
+        with (
+            patch("main.feedparser.parse", return_value=SimpleNamespace(entries=entries, bozo=0)),
+            patch("comparison_engine.fetch_article_text_for_analysis", side_effect=fake_fetch_text),
+            patch("ai_analyzer.urllib.request.urlopen", side_effect=OSError("Gemini unreachable")),
+        ):
+            s_ai_fail, b_ai_fail = call_asgi_request(
+                "POST",
+                "/articles/compare",
+                body={
+                    "title": "Parliament passes carbon tax bill - Telegraph",
+                    "link": "https://telegraph.example.com/carbon-tax-ai-fail",
+                    "published": "2026-12-17T10:30:00Z",
+                    "content": "Parliament passed the carbon tax bill.",
+                },
+                headers=h1,
+            )
+        self.assertEqual(s_ai_fail, 202)
+        _, poll_ai_fail = call_asgi_request(
+            "GET", f"/articles/{b_ai_fail['article_id']}/comparison", headers=h1
+        )
+        self.assertEqual(poll_ai_fail["status"], "failed")
+        self.assertIn("Failed to contact Gemini API", poll_ai_fail["error_message"])
+
+        # 6. Gemini response with thought part + ```json fences parses cleanly
+        from comparison_engine import generate_cross_publisher_comparison
+
+        class FakeFencedThoughtGeminiResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, _n=-1):
+                fenced = (
+                    "```json\n"
+                    + json.dumps(
+                        {
+                            "article_summaries": [
+                                {
+                                    "article_index": 1,
+                                    "publisher": "Reuters",
+                                    "summary": "Reuters summarized the vote.",
+                                    "observations": "Procedural focus.",
+                                },
+                                {
+                                    "article_index": 2,
+                                    "publisher": "BBC",
+                                    "summary": "BBC noted consumer concern.",
+                                    "observations": "Household cost angle.",
+                                },
+                            ],
+                            "common_facts": [],
+                            "coverage_differences": [],
+                            "conflicting_claims": [],
+                            "headline_framing": {"summary": "Neutral vs conflict framing.", "comparisons": []},
+                            "missing_context": [],
+                            "overall_comparison": "Fenced comparison parsed cleanly.",
+                        }
+                    )
+                    + "\n```"
+                )
+                return json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "finishReason": "STOP",
+                                "content": {
+                                    "parts": [
+                                        {"thought": True, "text": "Let me analyze these articles..."},
+                                        {"text": fenced},
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+        with patch("ai_analyzer.urllib.request.urlopen", return_value=FakeFencedThoughtGeminiResp()):
+            fenced_res = generate_cross_publisher_comparison(
+                source_article={"title": "Test", "source": "AP", "content_source": "rss_snippet", "text_for_ai": "A"},
+                compared_articles=[
+                    {"title": "R1", "link": "https://reuters.com/1", "source": "Reuters", "content_source": "rss_snippet", "text_for_ai": "B"},
+                    {"title": "B1", "link": "https://bbc.com/1", "source": "BBC", "content_source": "rss_snippet", "text_for_ai": "C"},
+                ],
+                api_key="AIzaSyTestKey1234567890",
+            )
+        self.assertEqual(fenced_res["overall_comparison"], "Fenced comparison parsed cleanly.")
+        self.assertEqual(fenced_res["compared_articles"][0]["summary"], "Reuters summarized the vote.")
+
+    def test_fact_check_claim_extraction_opinion_exclusion_and_ssrf_protection(self):
+        # 1 & 2. Successful claim extraction + exclusion of opinions, predictions, and rhetorical claims
+        mock_claims_payload = {
+            "claims": [
+                {
+                    "claim_id": "c1",
+                    "claim_text": "India's retail inflation eased to 4.8% in November 2026, according to ministry data.",
+                    "claim_type": "numerical",
+                    "importance": "high",
+                },
+                {
+                    "claim_id": "c2",
+                    "claim_text": "Why wouldn't consumers celebrate this brilliant economic miracle?",
+                    "claim_type": "event_fact",
+                    "importance": "low",
+                },
+                {
+                    "claim_id": "c3",
+                    "claim_text": "The central bank will probably cut interest rates twice next year.",
+                    "claim_type": "scientific_economic",
+                    "importance": "medium",
+                },
+                {
+                    "claim_id": "c4",
+                    "claim_text": "The Finance Ministry announced a Rs 12,000 crore credit guarantee scheme for small exporters.",
+                    "claim_type": "policy_decision",
+                    "importance": "high",
+                },
+                {
+                    "claim_id": "c5",
+                    "claim_text": "Food prices rose 5.2% year-on-year in the same November survey.",
+                    "claim_type": "numerical",
+                    "importance": "medium",
+                },
+                {
+                    "claim_id": "c6",
+                    "claim_text": "The RBI Governor stated on Thursday that core inflation remained below 4%.",
+                    "claim_type": "attributed_statement",
+                    "importance": "high",
+                },
+            ]
+        }
+
+        class FakeClaimsResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, _n=-1):
+                return json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "finishReason": "STOP",
+                                "content": {
+                                    "parts": [
+                                        {"thought": True, "text": "Filtering claims carefully..."},
+                                        {"text": json.dumps(mock_claims_payload)},
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+        with patch("ai_analyzer.urllib.request.urlopen", return_value=FakeClaimsResp()):
+            extracted = extract_verifiable_claims(
+                title="Inflation eases to 4.8% as ministry unveils export credit scheme",
+                article_text="India's retail inflation eased to 4.8% in November 2026 while food prices rose 5.2%.",
+                analysis_source="full_article",
+                api_key="AIzaSyFactCheckTestKey12345",
+            )
+
+        texts = [c["claim_text"] for c in extracted]
+        self.assertEqual(len(extracted), 4)
+        self.assertFalse(any("Why wouldn't" in t or "will probably" in t for t in texts))
+        self.assertEqual([c["claim_id"] for c in extracted], ["C1", "C2", "C3", "C4"])
+        self.assertIn("India's retail inflation eased to 4.8% in November 2026, according to ministry data.", texts)
+
+        # 3, 4 & 15. Evidence discovery, duplicate/syndicated filtering, DB cache hit reuse, and SSRF protection
+        rss_candidates = [
+            # Same URL as source -> excluded
+            {
+                "title": "Inflation eases to 4.8% - Source Outlet",
+                "link": "https://source.example.com/inflation?utm_source=rss",
+                "source": "Source Outlet",
+                "published": "2026-12-17T10:00:00Z",
+                "content": "Original article snippet.",
+            },
+            # Same publisher as source -> excluded
+            {
+                "title": "Followup on November inflation data - Source Outlet",
+                "link": "https://source.example.com/followup",
+                "source": "Source Outlet",
+                "published": "2026-12-17T11:00:00Z",
+                "content": "Same outlet follow-up.",
+            },
+            # SSRF internal/metadata URLs -> rejected before network access
+            {
+                "title": "Ministry internal report on November 4.8% retail inflation",
+                "link": "http://127.0.0.1:8080/internal-inflation",
+                "source": "InternalHost",
+                "published": "2026-12-17T10:30:00Z",
+                "content": "Localhost internal link should be blocked.",
+            },
+            {
+                "title": "Cloud metadata inflation report 4.8% retail data",
+                "link": "http://169.254.169.254/latest/meta-data/",
+                "source": "MetadataHost",
+                "published": "2026-12-17T10:35:00Z",
+                "content": "Metadata IP should be blocked.",
+            },
+            # Valid primary-style reporter (reused from DB lookup without HTTP fetch!)
+            {
+                "title": "India retail inflation slows to 4.8% in November, food prices up 5.2% - Reuters",
+                "link": "https://reuters.example.com/india-inflation-november",
+                "source": "Reuters",
+                "published": "2026-12-17T11:00:00Z",
+                "content": "Reuters snippet.",
+            },
+            # Syndicated copy of Reuters headline from another site -> filtered
+            {
+                "title": "India retail inflation slows to 4.8% in November, food prices up 5.2% - SyndicatedDaily",
+                "link": "https://syndicated.example.com/repost-inflation",
+                "source": "SyndicatedDaily",
+                "published": "2026-12-17T11:15:00Z",
+                "content": "Syndicated snippet.",
+            },
+            # Second independent outlet (fetched live)
+            {
+                "title": "Finance Ministry unveils Rs 12,000 crore credit guarantee scheme for small exporters - The Hindu",
+                "link": "https://thehindu.example.com/export-credit-scheme",
+                "source": "The Hindu",
+                "published": "2026-12-17T12:00:00Z",
+                "content": "The Hindu snippet on export credit guarantee.",
+            },
+        ]
+
+        fetched_urls: list[str] = []
+
+        def fake_fetch_evidence(url, title, content):
+            fetched_urls.append(url)
+            if "thehindu" in url:
+                return (
+                    "Official announcement confirmed a Rs 12,000 crore credit guarantee facility for MSME exporters.",
+                    "full_article",
+                )
+            return (f"{title} — {content}", "rss_snippet")
+
+        with (
+            patch("fact_check_engine.resolve_google_news_url", side_effect=lambda u: u),
+            patch("fact_check_engine.fetch_article_text_for_analysis", side_effect=fake_fetch_evidence),
+        ):
+            evidence = discover_evidence_for_claims(
+                source_title="Inflation eases to 4.8% as ministry unveils export credit scheme - Source Outlet",
+                source_link="https://source.example.com/inflation",
+                source_published="2026-12-17T09:30:00Z",
+                claims=extracted,
+                rss_search_fn=lambda _q: list(rss_candidates),
+                db_lookup_fn=lambda _links: {
+                    "https://reuters.example.com/india-inflation-november": {
+                        "content": "Ministry data showed retail inflation at 4.8% and food inflation at 5.2% in November 2026.",
+                        "content_source": "full_article",
+                    }
+                },
+            )
+
+        evidence_publishers = [e["publisher"] for e in evidence]
+        evidence_urls = [e["url"] for e in evidence]
+        self.assertIn("Reuters", evidence_publishers)
+        self.assertIn("The Hindu", evidence_publishers)
+        self.assertNotIn("Source Outlet", evidence_publishers)
+        self.assertNotIn("SyndicatedDaily", evidence_publishers)
+        self.assertFalse(any("127.0.0.1" in u or "169.254.169.254" in u for u in evidence_urls))
+        # Reuters came from db_lookup_fn, so HTTP extraction was skipped for it
+        self.assertNotIn("https://reuters.example.com/india-inflation-november", fetched_urls)
+
+        # Direct SSRF guard verification on fetch_article_text_for_analysis with private URLs (no urlopen allowed)
+        with patch("ai_analyzer.urllib.request.urlopen", side_effect=AssertionError("SSRF URL should never be opened")):
+            ssrf_text, ssrf_src = fetch_article_text_for_analysis(
+                "http://10.0.0.42/secret-doc",
+                "Secret title",
+                "Fallback snippet content",
+            )
+        self.assertEqual(ssrf_src, "rss_snippet")
+        self.assertIn("Fallback snippet content", ssrf_text)
+
+    def test_fact_check_verdicts_conflicting_sources_and_snippet_only_guardrails(self):
+        # 5, 6, 7, 8, 9 & 14. Supported, partially_supported, contradicted, insufficient_evidence,
+        # conflicting sources confidence cap, hallucinated source_id stripping, and RSS snippet-only note
+        claims = [
+            {"claim_id": "c1", "claim_text": "Retail inflation fell to 4.8%.", "claim_type": "numerical", "importance": "high"},
+            {"claim_id": "c2", "claim_text": "Exports rose 12% across all sectors.", "claim_type": "numerical", "importance": "medium"},
+            {"claim_id": "c3", "claim_text": "The tax bill was passed unanimously without opposition.", "claim_type": "policy_decision", "importance": "high"},
+            {"claim_id": "c4", "claim_text": "Private investment doubled overnight.", "claim_type": "numerical", "importance": "low"},
+            {"claim_id": "c5", "claim_text": "Grid tariffs were cut by Rs 2 per unit.", "claim_type": "policy_decision", "importance": "high"},
+        ]
+
+        snippet_sources = [
+            {
+                "source_id": "s1",
+                "publisher": "Reuters",
+                "title": "Official data puts inflation at 4.8%",
+                "url": "https://reuters.example.com/1",
+                "published": "2026-12-17T10:00:00Z",
+                "excerpt": "Official figures confirmed retail inflation slowed to 4.8%.",
+                "content_source": "rss_snippet",
+                "matched_claims": ["c1"],
+            },
+            {
+                "source_id": "s2",
+                "publisher": "BBC",
+                "title": "Lawmakers voted 210-185 on tax bill; manufacturing exports rose 12%",
+                "url": "https://bbc.example.com/2",
+                "published": "2026-12-17T11:00:00Z",
+                "excerpt": "Opposition voted against the tax bill (210-185). Manufacturing exports grew 12%, while services were flat.",
+                "content_source": "rss_snippet",
+                "matched_claims": ["c2", "c3", "c5"],
+            },
+            {
+                "source_id": "s3",
+                "publisher": "Financial Times",
+                "title": "Regulator kept grid tariffs unchanged",
+                "url": "https://ft.example.com/3",
+                "published": "2026-12-17T12:00:00Z",
+                "excerpt": "Tariff authority left rates unchanged, though state subsidy lowered bills by Rs 2 for farmers only.",
+                "content_source": "rss_snippet",
+                "matched_claims": ["c5"],
+            },
+        ]
+
+        mock_verdict_payload = {
+            "results": [
+                {
+                    "claim_id": "c1",
+                    "status": "supported",
+                    "explanation": "Reuters snippet cites official statistics confirming 4.8% retail inflation.",
+                    "supporting_evidence": [{"source_id": "s1", "passage": "retail inflation slowed to 4.8%."}],
+                    "contradicting_evidence": [],
+                    "confidence": "high",  # should be capped at medium because only rss_snippet!
+                    "limitations": "",
+                },
+                {
+                    "claim_id": "c2",
+                    "status": "partially_supported",
+                    "explanation": "Manufacturing exports rose 12%, but services were flat rather than all sectors.",
+                    "supporting_evidence": [{"source_id": "s2", "passage": "Manufacturing exports grew 12%"}],
+                    "contradicting_evidence": [],
+                    "confidence": "medium",
+                    "limitations": "Sector breakdown relies on snippet.",
+                },
+                {
+                    "claim_id": "c3",
+                    "status": "contradicted",
+                    "explanation": "Parliamentary vote records show a 210-185 vote with opposition voting against.",
+                    "supporting_evidence": [],
+                    "contradicting_evidence": [{"source_id": "s2", "passage": "Opposition voted against the tax bill (210-185)."}],
+                    "confidence": "high",  # capped at medium due to snippet-only evidence
+                    "limitations": "",
+                },
+                {
+                    "claim_id": "c4",
+                    "status": "supported",
+                    "explanation": "Hallucinated citation should be dropped and downgraded to insufficient_evidence.",
+                    "supporting_evidence": [{"source_id": "s999", "passage": "Fabricated quote."}],
+                    "contradicting_evidence": [],
+                    "confidence": "high",
+                    "limitations": "",
+                },
+                {
+                    "claim_id": "c5",
+                    "status": "supported",  # mixed support+contradict -> downgraded to partially_supported & confidence <= medium
+                    "explanation": "Sources disagree: one notes a farm-only subsidy while FT reports regulator kept base tariffs unchanged.",
+                    "supporting_evidence": [{"source_id": "s3", "passage": "state subsidy lowered bills by Rs 2 for farmers only."}],
+                    "contradicting_evidence": [{"source_id": "s3", "passage": "Tariff authority left rates unchanged"}],
+                    "confidence": "high",
+                    "limitations": "Conflicting accounts.",
+                },
+            ],
+            "overall_summary": "Two claims are supported or partially supported, one is contradicted, and one lacks evidence.",
+            "coverage_note": "Evaluated across three RSS snippets.",
+        }
+
+        class FakeVerifyResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, _n=-1):
+                return json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "finishReason": "STOP",
+                                "content": {"parts": [{"text": json.dumps(mock_verdict_payload)}]},
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+        with patch("ai_analyzer.urllib.request.urlopen", return_value=FakeVerifyResp()):
+            verified = verify_claims_against_evidence(
+                title="Inflation and Tariff Update",
+                analysis_source="rss_snippet",
+                claims=claims,
+                evidence_sources=snippet_sources,
+                api_key="AIzaSyFactCheckTestKey12345",
+            )
+
+        self.assertEqual(verified["source_context_mode"], "rss_snippet")
+        self.assertIn("rss snippets", verified["coverage_note"].lower())
+        by_id = {c["claim_id"]: c for c in verified["claims"]}
+        self.assertEqual(by_id["c1"]["status"], "supported")
+        self.assertEqual(by_id["c1"]["confidence"], "medium")  # snippet cap
+        self.assertIn("rss snippets", by_id["c1"]["limitations"].lower())
+        self.assertEqual(by_id["c1"]["source_links"], ["https://reuters.example.com/1"])
+        self.assertEqual(by_id["c2"]["status"], "partially_supported")
+        self.assertEqual(by_id["c3"]["status"], "contradicted")
+        self.assertEqual(by_id["c3"]["confidence"], "medium")
+        self.assertEqual(by_id["c4"]["status"], "insufficient_evidence")  # hallucinated source_id stripped!
+        self.assertEqual(by_id["c4"]["confidence"], "low")
+        self.assertEqual(by_id["c4"]["supporting_evidence"], [])
+        self.assertEqual(by_id["c5"]["status"], "partially_supported")  # conflicting support+contradict
+        self.assertEqual(by_id["c5"]["confidence"], "medium")
+
+        # Empty evidence list skips Gemini completely and returns insufficient_evidence for all claims
+        with patch("ai_analyzer.urllib.request.urlopen", side_effect=AssertionError("Should not call Gemini with no evidence")):
+            empty_verified = verify_claims_against_evidence(
+                title="No Evidence Case",
+                analysis_source="rss_snippet",
+                claims=claims[:2],
+                evidence_sources=[],
+                api_key="AIzaSyFactCheckTestKey12345",
+            )
+        self.assertTrue(all(c["status"] == "insufficient_evidence" for c in empty_verified["claims"]))
+
+    def test_fact_check_api_lifecycle_cache_dedup_force_and_failure_recovery(self):
+        # 10, 11, 12 & 13. Full endpoint async lifecycle, caching across users, dedup, force regen, failure & recovery
+        with self.TestingSessionLocal() as db:
+            u1 = User(
+                name="Alice",
+                email="alice-fc@example.com",
+                password_hash="not-used",
+                google_api_key=encrypt_api_key("AIzaSyFactCheckUser1Key123"),
+            )
+            u2 = User(
+                name="Bob",
+                email="bob-fc-nokey@example.com",
+                password_hash="not-used",
+                google_api_key=None,
+            )
+            db.add(u1)
+            db.add(u2)
+            db.commit()
+            db.refresh(u1)
+            db.refresh(u2)
+            token1 = create_access_token(u1.id, u1.email)
+            token2 = create_access_token(u2.id, u2.email)
+
+        h1 = [(b"authorization", f"Bearer {token1}".encode("utf-8"))]
+        h2 = [(b"authorization", f"Bearer {token2}".encode("utf-8"))]
+
+        # Missing auth -> 401
+        s_unauth, _ = call_asgi_request("GET", "/articles/1/fact-check")
+        self.assertEqual(s_unauth, 401)
+
+        # Missing article -> 404
+        s_missing, _ = call_asgi_request("GET", "/articles/999999/fact-check", headers=h1)
+        self.assertEqual(s_missing, 404)
+
+        # Uncached request from user without API key -> 403
+        s_nokey, _ = call_asgi_request(
+            "POST",
+            "/articles/fact-check",
+            body={
+                "title": "Central bank cuts rate by 25 bps - AP",
+                "link": "https://ap.example.com/rate-cut",
+                "published": "2026-12-17T10:00:00Z",
+                "content": "The central bank cut its policy rate by 25 basis points to 6.25%.",
+            },
+            headers=h2,
+        )
+        self.assertEqual(s_nokey, 403)
+
+        entries = [
+            SimpleNamespace(
+                title="Central bank lowers benchmark rate by 25 bps to 6.25% - Reuters",
+                link="https://reuters.example.com/rate-cut",
+                published="Thu, 17 Dec 2026 11:00:00 GMT",
+                summary="Policymakers lowered the benchmark rate by 25 basis points to 6.25%.",
+                source=SimpleNamespace(title="Reuters"),
+            ),
+            SimpleNamespace(
+                title="Rate cut of 25 bps confirmed at 6.25% policy level - BBC",
+                link="https://bbc.example.com/rate-cut",
+                published="Thu, 17 Dec 2026 11:30:00 GMT",
+                summary="The central bank announced a 25 bps reduction.",
+                source=SimpleNamespace(title="BBC"),
+            ),
+        ]
+
+        gemini_call_state = {"count": 0}
+
+        class FakeGeminiFactCheckResp:
+            def __init__(self, payload: dict):
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, _n=-1):
+                return json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "finishReason": "STOP",
+                                "content": {"parts": [{"text": json.dumps(self._payload)}]},
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+        def fake_gemini_urlopen(_req, timeout=None):
+            gemini_call_state["count"] += 1
+            if gemini_call_state["count"] % 2 == 1:
+                return FakeGeminiFactCheckResp(
+                    {
+                        "claims": [
+                            {
+                                "claim_id": "c1",
+                                "claim_text": "The central bank cut its policy rate by 25 basis points to 6.25%.",
+                                "claim_type": "numerical",
+                                "importance": "high",
+                            },
+                            {
+                                "claim_id": "c2",
+                                "claim_text": "Policymakers announced the rate reduction on Thursday.",
+                                "claim_type": "policy_decision",
+                                "importance": "medium",
+                            },
+                        ]
+                    }
+                )
+            return FakeGeminiFactCheckResp(
+                {
+                    "results": [
+                        {
+                            "claim_id": "c1",
+                            "status": "supported",
+                            "explanation": "Both Reuters and BBC report the 25 bps cut to 6.25%.",
+                            "supporting_evidence": [
+                                {"source_id": "s1", "passage": "lowered the benchmark rate by 25 basis points to 6.25%."},
+                                {"source_id": "s2", "passage": "Reuters official data confirmed 25 bps cut to 6.25%."},
+                            ],
+                            "contradicting_evidence": [],
+                            "confidence": "high",
+                            "limitations": "",
+                        },
+                        {
+                            "claim_id": "c2",
+                            "status": "supported",
+                            "explanation": "Confirmed by central bank announcement coverage.",
+                            "supporting_evidence": [
+                                {"source_id": "s2", "passage": "central bank announced a 25 bps reduction."},
+                            ],
+                            "contradicting_evidence": [],
+                            "confidence": "medium",
+                            "limitations": "",
+                        },
+                    ],
+                    "overall_summary": "Retrieved Reuters and BBC reports support the 25 bps policy rate cut.",
+                    "coverage_note": "Full text available for Reuters; BBC relied on RSS snippet.",
+                }
+            )
+
+        def fake_fc_fetch(url, title, content):
+            if "ap.example.com" in (url or ""):
+                return ("The central bank cut its policy rate by 25 basis points to 6.25% on Thursday.", "full_article")
+            if "reuters" in (url or ""):
+                return ("Full Reuters report: policymakers lowered the benchmark rate by 25 basis points to 6.25%.", "full_article")
+            return (f"{title} — {content}", "rss_snippet")
+
+        with (
+            patch("main.feedparser.parse", return_value=SimpleNamespace(entries=entries, bozo=0)),
+            patch("fact_check_engine.resolve_google_news_url", side_effect=lambda u: u),
+            patch("fact_check_engine.fetch_article_text_for_analysis", side_effect=fake_fc_fetch),
+            patch("ai_analyzer.urllib.request.urlopen", side_effect=fake_gemini_urlopen),
+        ):
+            s_post, b_post = call_asgi_request(
+                "POST",
+                "/articles/fact-check",
+                body={
+                    "title": "Central bank cuts rate by 25 bps - AP",
+                    "link": "https://ap.example.com/rate-cut",
+                    "published": "2026-12-17T10:00:00Z",
+                    "content": "The central bank cut its policy rate by 25 basis points to 6.25%.",
+                },
+                headers=h1,
+            )
+
+        self.assertEqual(s_post, 202)
+        self.assertEqual(b_post["status"], "pending")
+        article_id = b_post["article_id"]
+
+        # Discovered evidence articles were NOT inserted into Articles table (only original AP article)
+        with self.TestingSessionLocal() as db:
+            self.assertEqual(db.query(Articles).count(), 1)
+
+        s_get, b_get = call_asgi_request("GET", f"/articles/{article_id}/fact-check", headers=h1)
+        self.assertEqual(s_get, 200)
+        self.assertEqual(b_get["status"], "completed")
+        self.assertEqual(len(b_get["claims"]), 2)
+        self.assertEqual(b_get["claims"][0]["status"], "supported")
+        self.assertEqual(b_get["claims"][0]["confidence"], "high")
+        self.assertEqual(b_get["source_context_mode"], "mixed")
+
+        # 10. Cached reuse: even Bob (without an API key) gets 200 cached=True without calling Gemini again!
+        calls_before_cache = gemini_call_state["count"]
+        s_cached, b_cached = call_asgi_request(
+            "POST",
+            f"/articles/{article_id}/fact-check",
+            headers=h2,
+        )
+        self.assertEqual(s_cached, 200)
+        self.assertTrue(b_cached["cached"])
+        self.assertEqual(b_cached["status"], "completed")
+        self.assertEqual(gemini_call_state["count"], calls_before_cache)
+
+        # 11. Concurrent request deduplication when job is active
+        with self.TestingSessionLocal() as db:
+            fc_row = db.query(ArticleFactCheck).filter(ArticleFactCheck.article_id == article_id).one()
+            fc_row.status = "pending"
+            fc_row.updated_at = fc_row.updated_at
+            db.commit()
+        _active_fact_check_jobs.add(article_id)
+        try:
+            with patch("main.BackgroundTasks.add_task") as mock_bg:
+                s_dedup, b_dedup = call_asgi_request(
+                    "POST",
+                    f"/articles/{article_id}/fact-check",
+                    headers=h1,
+                )
+            self.assertEqual(s_dedup, 202)
+            self.assertEqual(b_dedup["status"], "pending")
+            mock_bg.assert_not_called()
+        finally:
+            _active_fact_check_jobs.discard(article_id)
+            with self.TestingSessionLocal() as db:
+                fc_row = db.query(ArticleFactCheck).filter(ArticleFactCheck.article_id == article_id).one()
+                fc_row.status = "completed"
+                db.commit()
+
+        # 13. Failed AI request sets status="failed", cleans up _active_fact_check_jobs, and allows retry
+        _rss_query_cache.clear()
+        with (
+            patch("main.feedparser.parse", return_value=SimpleNamespace(entries=entries, bozo=0)),
+            patch("fact_check_engine.resolve_google_news_url", side_effect=lambda u: u),
+            patch("fact_check_engine.fetch_article_text_for_analysis", side_effect=fake_fc_fetch),
+            patch("ai_analyzer.urllib.request.urlopen", side_effect=RuntimeError("Gemini 503 outage")),
+        ):
+            s_fail_start, _ = call_asgi_request(
+                "POST",
+                f"/articles/{article_id}/fact-check",
+                params={"force": "true"},
+                headers=h1,
+            )
+        self.assertEqual(s_fail_start, 202)
+        self.assertNotIn(article_id, _active_fact_check_jobs)
+
+        s_failed, b_failed = call_asgi_request("GET", f"/articles/{article_id}/fact-check", headers=h1)
+        self.assertEqual(s_failed, 200)
+        self.assertEqual(b_failed["status"], "failed")
+        self.assertIn("Failed to contact Gemini API", b_failed["error_message"])
+
+        # 12 & 13 recovery: Force/retry after failure regenerates and succeeds
+        _rss_query_cache.clear()
+        gemini_call_state["count"] = 0
+        with (
+            patch("main.feedparser.parse", return_value=SimpleNamespace(entries=entries, bozo=0)),
+            patch("fact_check_engine.resolve_google_news_url", side_effect=lambda u: u),
+            patch("fact_check_engine.fetch_article_text_for_analysis", side_effect=fake_fc_fetch),
+            patch("ai_analyzer.urllib.request.urlopen", side_effect=fake_gemini_urlopen),
+        ):
+            s_retry, b_retry = call_asgi_request(
+                "POST",
+                f"/articles/{article_id}/fact-check",
+                headers=h1,
+            )
+        self.assertEqual(s_retry, 202)
+        self.assertNotIn(article_id, _active_fact_check_jobs)
+
+        s_recovered, b_recovered = call_asgi_request("GET", f"/articles/{article_id}/fact-check", headers=h1)
+        self.assertEqual(s_recovered, 200)
+        self.assertEqual(b_recovered["status"], "completed")
+        self.assertEqual(len(b_recovered["claims"]), 2)
 
 
 if __name__ == "__main__":

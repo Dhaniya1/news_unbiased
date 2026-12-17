@@ -1,5 +1,6 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import gzip
 import html
 from html.parser import HTMLParser
 import ipaddress
@@ -9,17 +10,19 @@ import re
 import socket
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
 from urllib.parse import urljoin, urlparse
 
+from rss_cache import canonicalize_article_url
+
 logger = logging.getLogger(__name__)
 
-_REQUEST_TIMEOUT_SECONDS = 2.5
+_REQUEST_TIMEOUT_SECONDS = 4.0
 _GNEWS_RESOLVE_TIMEOUT_SECONDS = 4.0
-_BATCH_TIMEOUT_SECONDS = 5.5
+_BATCH_TIMEOUT_SECONDS = 14.0
 _MAX_HTML_BYTES = 262_144
 _MAX_GNEWS_HTML_BYTES = 1_048_576
 _MAX_REDIRECTS = 5
@@ -30,7 +33,32 @@ _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
-_METADATA_PRIORITY = ("og:image", "twitter:image", "twitter:image:src")
+_METADATA_PRIORITY = (
+    "og:image",
+    "og:image:secure_url",
+    "og:image:url",
+    "twitter:image",
+    "twitter:image:src",
+)
+_CHROME_SKIP_TAGS = {"nav", "footer", "header", "aside", "svg", "noscript", "script", "style"}
+_NOISE_IMAGE_TOKENS = (
+    "favicon",
+    "sprite",
+    "pixel",
+    "spacer",
+    "1x1",
+    "blank.",
+    "spinner",
+    "loading",
+    "avatar",
+    "/logo",
+    "logo.",
+    "badge",
+    "emoji",
+    "doubleclick",
+    "googlesyndication",
+    "scorecardresearch",
+)
 _GNEWS_ATTR_ID_RE = re.compile(r'data-n-a-id=["\']([^"\']+)["\']')
 _GNEWS_ATTR_TS_RE = re.compile(r'data-n-a-ts=["\']([^"\']+)["\']')
 _GNEWS_ATTR_SG_RE = re.compile(r'data-n-a-sg=["\']([^"\']+)["\']')
@@ -45,18 +73,25 @@ _FETCHED_HTML_CACHE_MAX_SIZE = 100
 _cache_lock = threading.Lock()
 
 
+def _cache_url_key(article_url: str | None) -> str:
+    if not article_url:
+        return ""
+    return canonicalize_article_url(article_url) or article_url
+
+
 def get_cached_fetched_html(article_url: str | None) -> str | None:
     """Return recently downloaded publisher HTML for an article URL if still fresh."""
     if not article_url:
         return None
+    cache_key = _cache_url_key(article_url)
     now = time.monotonic()
     with _cache_lock:
-        entry = _fetched_html_cache.get(article_url)
+        entry = _fetched_html_cache.get(cache_key)
         if entry is None:
             return None
         expires_at, html_text = entry
         if now >= expires_at:
-            _fetched_html_cache.pop(article_url, None)
+            _fetched_html_cache.pop(cache_key, None)
             return None
         return html_text
 
@@ -64,27 +99,66 @@ def get_cached_fetched_html(article_url: str | None) -> str | None:
 def _store_fetched_html(article_url: str, html_text: str) -> None:
     if not article_url or not html_text:
         return
+    cache_key = _cache_url_key(article_url)
     with _cache_lock:
         if len(_fetched_html_cache) >= _FETCHED_HTML_CACHE_MAX_SIZE:
             oldest = next(iter(_fetched_html_cache), None)
             if oldest is not None:
                 _fetched_html_cache.pop(oldest, None)
-        _fetched_html_cache[article_url] = (
+        _fetched_html_cache[cache_key] = (
             time.monotonic() + _FETCHED_HTML_CACHE_TTL_SECONDS,
             html_text,
         )
 
 
+def _first_srcset_url(raw_srcset: str) -> str:
+    for entry in raw_srcset.split(","):
+        parts = entry.strip().split()
+        if parts and parts[0]:
+            return parts[0]
+    return ""
+
+
+def _parse_int_dimension(raw_val: str) -> int | None:
+    digits = "".join(ch for ch in raw_val.strip() if ch.isdigit())
+    if not digits:
+        return None
+    try:
+        return int(digits)
+    except ValueError:
+        return None
+
+
+def _is_usable_webpage_image_candidate(candidate: str, attr_map: dict[str, str]) -> bool:
+    if not candidate:
+        return False
+    lowered = candidate.strip().lower()
+    if lowered.startswith("data:") or ".svg" in lowered.split("?", 1)[0]:
+        return False
+    if any(token in lowered for token in _NOISE_IMAGE_TOKENS):
+        return False
+    width = _parse_int_dimension(attr_map.get("width", ""))
+    height = _parse_int_dimension(attr_map.get("height", ""))
+    if (width is not None and width < 120) or (height is not None and height < 120):
+        return False
+    return True
+
+
 class _MetadataImageParser(HTMLParser):
-    """HTML parser extracting OG/Twitter meta tags, JSON-LD scripts, and itemprop=image."""
+    """HTML parser extracting OG/Twitter meta tags, JSON-LD, itemprop, and lead webpage images."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.meta_images: dict[str, str] = {}
+        self.link_images: list[str] = []
         self.jsonld_blocks: list[str] = []
         self.itemprop_images: list[str] = []
+        self.article_body_images: list[str] = []
+        self.body_images: list[str] = []
         self._in_jsonld = False
         self._jsonld_chunks: list[str] = []
+        self._chrome_skip_depth = 0
+        self._article_container_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_lower = tag.lower()
@@ -95,7 +169,15 @@ class _MetadataImageParser(HTMLParser):
             if "ld+json" in script_type:
                 self._in_jsonld = True
                 self._jsonld_chunks = []
+            self._chrome_skip_depth += 1
             return
+
+        if tag_lower in _CHROME_SKIP_TAGS:
+            self._chrome_skip_depth += 1
+            return
+
+        if tag_lower in ("article", "main", "figure"):
+            self._article_container_depth += 1
 
         if tag_lower == "meta":
             key = (attr_map.get("property") or attr_map.get("name") or "").strip().lower()
@@ -103,6 +185,13 @@ class _MetadataImageParser(HTMLParser):
                 content = attr_map.get("content", "").strip()
                 if content:
                     self.meta_images[key] = content
+
+        if tag_lower == "link":
+            rel_tokens = attr_map.get("rel", "").lower().split()
+            if "image_src" in rel_tokens:
+                href = attr_map.get("href", "").strip()
+                if href:
+                    self.link_images.append(href)
 
         itemprop_tokens = attr_map.get("itemprop", "").lower().split()
         if "image" in itemprop_tokens:
@@ -116,13 +205,38 @@ class _MetadataImageParser(HTMLParser):
             if candidate:
                 self.itemprop_images.append(candidate)
 
+        if self._chrome_skip_depth == 0 and (
+            tag_lower == "img"
+            or (tag_lower == "source" and self._article_container_depth > 0)
+        ):
+            raw_srcset = attr_map.get("data-srcset") or attr_map.get("srcset") or ""
+            candidate = (
+                attr_map.get("src")
+                or attr_map.get("data-src")
+                or attr_map.get("data-original")
+                or attr_map.get("data-lazy-src")
+                or _first_srcset_url(raw_srcset)
+                or ""
+            ).strip()
+            if _is_usable_webpage_image_candidate(candidate, attr_map):
+                if self._article_container_depth > 0:
+                    if len(self.article_body_images) < 12:
+                        self.article_body_images.append(candidate)
+                elif len(self.body_images) < 12:
+                    self.body_images.append(candidate)
+
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "script" and self._in_jsonld:
+        tag_lower = tag.lower()
+        if tag_lower == "script" and self._in_jsonld:
             self._in_jsonld = False
             block = "".join(self._jsonld_chunks).strip()
             if block:
                 self.jsonld_blocks.append(block)
             self._jsonld_chunks = []
+        if tag_lower in _CHROME_SKIP_TAGS and self._chrome_skip_depth > 0:
+            self._chrome_skip_depth -= 1
+        if tag_lower in ("article", "main", "figure") and self._article_container_depth > 0:
+            self._article_container_depth -= 1
 
     def handle_data(self, data: str) -> None:
         if self._in_jsonld and data:
@@ -352,6 +466,13 @@ def extract_metadata_image_from_html(html_text: str, base_url: str) -> str | Non
             base_url,
         )
 
+    for raw_value in parser.link_images:
+        resolved = _resolve_and_validate_image_url(raw_value, base_url)
+        if resolved:
+            logger.info("Selected link rel=image_src=%s for %s", resolved, base_url)
+            return resolved
+        logger.warning("Rejected candidate link[rel=image_src]=%r for %s", raw_value, base_url)
+
     for raw_value in jsonld_candidates:
         resolved = _resolve_and_validate_image_url(raw_value, base_url)
         if resolved:
@@ -366,29 +487,53 @@ def extract_metadata_image_from_html(html_text: str, base_url: str) -> str | Non
             return resolved
         logger.warning("Rejected candidate itemprop=image=%r for %s", raw_value, base_url)
 
-    logger.info("No og:image / twitter:image / json-ld / itemprop image found in HTML for %s", base_url)
+    for raw_value in parser.article_body_images:
+        resolved = _resolve_and_validate_image_url(raw_value, base_url)
+        if resolved:
+            logger.info("Selected webpage article <img>=%s for %s", resolved, base_url)
+            return resolved
+
+    for raw_value in parser.body_images:
+        resolved = _resolve_and_validate_image_url(raw_value, base_url)
+        if resolved:
+            logger.info("Selected webpage body <img>=%s for %s", resolved, base_url)
+            return resolved
+
+    logger.info(
+        "No og:image / twitter:image / json-ld / itemprop / body img found in HTML for %s",
+        base_url,
+    )
     return None
 
 
 def _is_negatively_cached(url: str) -> bool:
+    cache_key = _cache_url_key(url)
     with _cache_lock:
-        expires_at = _negative_cache.get(url)
+        expires_at = _negative_cache.get(cache_key)
         if expires_at is None:
             return False
         if time.monotonic() >= expires_at:
-            _negative_cache.pop(url, None)
+            _negative_cache.pop(cache_key, None)
             return False
         return True
 
 
+def is_negatively_cached(url: str | None) -> bool:
+    """Return True when url recently failed image extraction and is within negative-cache TTL."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    return _is_negatively_cached(url.strip())
+
+
 def _mark_negative_cache(url: str) -> None:
+    cache_key = _cache_url_key(url)
     with _cache_lock:
         if len(_negative_cache) >= _NEGATIVE_CACHE_MAX_SIZE:
             # Evict oldest insertion
             oldest_key = next(iter(_negative_cache), None)
             if oldest_key is not None:
                 _negative_cache.pop(oldest_key, None)
-        _negative_cache[url] = time.monotonic() + _NEGATIVE_CACHE_TTL_SECONDS
+        _negative_cache[cache_key] = time.monotonic() + _NEGATIVE_CACHE_TTL_SECONDS
 
 
 def is_google_news_article_url(url: str | None) -> bool:
@@ -441,8 +586,9 @@ def resolve_google_news_url(
     article_url: str, timeout: float = _GNEWS_RESOLVE_TIMEOUT_SECONDS
 ) -> str | None:
     """Resolve a Google News RSS wrapper link to the original publisher URL."""
+    cache_key = _cache_url_key(article_url)
     with _cache_lock:
-        cached = _resolved_url_cache.get(article_url)
+        cached = _resolved_url_cache.get(cache_key)
     if cached:
         return cached
 
@@ -450,7 +596,7 @@ def resolve_google_news_url(
     if legacy_url:
         logger.info("Resolved legacy Google News URL %s -> %s", article_url, legacy_url)
         with _cache_lock:
-            _resolved_url_cache[article_url] = legacy_url
+            _resolved_url_cache[cache_key] = legacy_url
         return legacy_url
 
     if not is_safe_fetch_url(article_url):
@@ -593,7 +739,7 @@ def resolve_google_news_url(
                     oldest = next(iter(_resolved_url_cache), None)
                     if oldest is not None:
                         _resolved_url_cache.pop(oldest, None)
-                _resolved_url_cache[article_url] = resolved_url
+                _resolved_url_cache[cache_key] = resolved_url
             return resolved_url
 
         logger.warning(
@@ -667,6 +813,12 @@ def fetch_opengraph_image(
                 return None
 
             raw_bytes = response.read(_MAX_HTML_BYTES)
+            content_encoding = (response.headers.get("Content-Encoding") or "").lower()
+            if "gzip" in content_encoding:
+                try:
+                    raw_bytes = gzip.decompress(raw_bytes)[:_MAX_HTML_BYTES]
+                except Exception:
+                    pass
             charset = "utf-8"
             if hasattr(response.headers, "get_content_charset"):
                 charset = response.headers.get_content_charset() or "utf-8"
@@ -694,16 +846,17 @@ def fetch_opengraph_image(
 
 
 def fetch_opengraph_images_batch(
-    url_by_id: dict[int, str],
-    max_workers: int = 5,
+    url_by_id: dict[Any, str],
+    max_workers: int = 10,
     per_request_timeout: float = _REQUEST_TIMEOUT_SECONDS,
     batch_timeout: float = _BATCH_TIMEOUT_SECONDS,
-) -> dict[int, str]:
-    """Fetch Open Graph images concurrently within a strict total time budget."""
+    on_result: Callable[[Any, str | None], None] | None = None,
+) -> dict[Any, str]:
+    """Fetch Open Graph images concurrently, optionally streaming each result as it finishes."""
     if not url_by_id:
         return {}
 
-    results: dict[int, str] = {}
+    results: dict[Any, str] = {}
     executor = ThreadPoolExecutor(max_workers=min(max_workers, len(url_by_id)))
     future_to_id = {
         executor.submit(fetch_opengraph_image, url, per_request_timeout): article_id
@@ -719,6 +872,11 @@ def fetch_opengraph_images_batch(
                 image_url = None
             if image_url:
                 results[article_id] = image_url
+            if on_result is not None:
+                try:
+                    on_result(article_id, image_url)
+                except Exception:
+                    logger.debug("Image enrichment callback failed for %r", article_id, exc_info=True)
     except TimeoutError:
         logger.debug("Timed out waiting for remaining OG metadata fetches")
     finally:

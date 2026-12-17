@@ -1,3 +1,6 @@
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import html
@@ -8,10 +11,28 @@ import re
 import threading
 import time
 from typing import Any, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 import urllib.request
 
-from ai_analyzer import analyze_article_with_gemini, fetch_article_text_for_analysis
+from ai_analyzer import (
+    ANALYSIS_VERSION,
+    analyze_article_with_gemini,
+    fetch_article_text_for_analysis,
+    get_active_gemini_model,
+)
+from comparison_engine import (
+    COMPARISON_VERSION,
+    compute_compared_urls_hash,
+    discover_related_articles,
+    generate_cross_publisher_comparison,
+    hydrate_compared_articles,
+)
+from fact_check_engine import (
+    FACT_CHECK_VERSION,
+    discover_evidence_for_claims,
+    extract_verifiable_claims,
+    verify_claims_against_evidence,
+)
 from auth import (
     check_rate_limit,
     create_access_token,
@@ -27,11 +48,20 @@ import feedparser
 from dependencies import get_db
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from image_extractor import fetch_opengraph_images_batch, is_valid_public_image_url
-from models import ArticleAnalysis, Articles, User
+from fastapi.responses import JSONResponse
+from image_extractor import (
+    fetch_opengraph_images_batch,
+    is_negatively_cached,
+    is_valid_public_image_url,
+)
+from models import ArticleAnalysis, ArticleComparison, ArticleFactCheck, Articles, User
+from rss_cache import InMemoryImageCache, InMemoryRSSCache, canonicalize_article_url
 from schemas import (
     ApiKeyUpdateRequest,
     ArticleAnalysisResponse,
+    ArticleAnalyzeRequest,
+    ArticleComparisonResponse,
+    ArticleFactCheckResponse,
     ArticleImagesResponse,
     AuthResponse,
     LoginRequest,
@@ -45,7 +75,52 @@ from sqlalchemy.orm import Session, sessionmaker
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI()
+_HOMEPAGE_CACHE_KEY = "__homepage__"
+_HOMEPAGE_RSS_URL = os.getenv("HOMEPAGE_RSS_URL", "https://news.google.com/rss")
+_RSS_CACHE_TTL_SECONDS = float(os.getenv("RSS_CACHE_TTL_SECONDS", "240"))
+_RSS_CACHE_MAX_SIZE = 200
+_MAX_RSS_BYTES = 2 * 1024 * 1024
+_PENDING_STALE_SECONDS = 90.0
+
+_rss_feed_cache = InMemoryRSSCache(
+    ttl_seconds=_RSS_CACHE_TTL_SECONDS, max_entries=_RSS_CACHE_MAX_SIZE
+)
+_rss_query_cache = _rss_feed_cache
+_rss_image_cache = InMemoryImageCache(max_size=1000)
+_rss_image_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="rss-img")
+
+
+async def _periodic_homepage_refresh_loop() -> None:
+    """Periodically warm and refresh the local homepage RSS cache."""
+    while True:
+        try:
+            await asyncio.to_thread(
+                _refresh_rss_feed_sync,
+                _HOMEPAGE_CACHE_KEY,
+                _HOMEPAGE_RSS_URL,
+                enrich_in_background=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Unexpected error during periodic homepage RSS refresh")
+        await asyncio.sleep(_RSS_CACHE_TTL_SECONDS)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    refresh_task = asyncio.create_task(_periodic_homepage_refresh_loop())
+    try:
+        yield
+    finally:
+        refresh_task.cancel()
+        try:
+            await refresh_task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(lifespan=lifespan)
 
 _configured_cors_origins = [
     origin.strip()
@@ -75,7 +150,14 @@ async def add_security_headers(request: Request, call_next):
     response.headers.setdefault(
         "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
     )
-    if request.url.path.startswith("/auth/") or request.url.path.endswith("/analyze"):
+    if (
+        request.url.path.startswith("/auth/")
+        or request.url.path.endswith("/analyze")
+        or request.url.path.endswith("/analysis")
+        or request.url.path.endswith("/compare")
+        or request.url.path.endswith("/comparison")
+        or request.url.path.endswith("/fact-check")
+    ):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
 
@@ -86,12 +168,6 @@ _RFC2822_DATE_PATTERN = (
     r"^([A-Za-z]{3},\s+)?\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}(:\d{2})?"
     r"(\s+([A-Za-z]{1,5}|[+-]\d{4}))?$"
 )
-
-_RSS_CACHE_TTL_SECONDS = 180.0
-_RSS_CACHE_MAX_SIZE = 200
-_MAX_RSS_BYTES = 2 * 1024 * 1024
-_rss_query_cache: dict[str, float] = {}
-_rss_cache_lock = threading.Lock()
 
 
 def _entry_get(entry: Any, key: str, default: Any = None) -> Any:
@@ -244,147 +320,232 @@ def _build_published_order_by(db: Session) -> tuple[Any, ...]:
     return (Articles.published.desc().nulls_last(), Articles.id.desc())
 
 
-def _save_new_articles(db: Session, entries: list[Any]) -> int:
-    """Persist non-duplicate RSS entries and return the count of newly saved rows."""
-    seen_links: set[str] = set()
-    candidates: list[dict[str, Any]] = []
+def _extract_source_name(entry: Any, title: str, link: str) -> str | None:
+    src = _entry_get(entry, "source")
+    if isinstance(src, dict):
+        src_title = src.get("title")
+        if isinstance(src_title, str) and src_title.strip():
+            return src_title.strip()
+    elif src is not None:
+        src_title = getattr(src, "title", None)
+        if isinstance(src_title, str) and src_title.strip():
+            return src_title.strip()
 
-    for entry in entries:
-        raw_link = _entry_get(entry, "link")
-        link = raw_link.strip() if isinstance(raw_link, str) else None
-        if not link or link in seen_links:
-            continue
-        seen_links.add(link)
-
-        content = _entry_get(entry, "summary") or _entry_get(entry, "description") or ""
-        rss_img_url = _extract_image_url(entry, content)
-        candidates.append(
-            {
-                "title": _entry_get(entry, "title", ""),
-                "link": link,
-                "published": _normalize_published_date(entry),
-                "content": content,
-                "img_url": rss_img_url,
-            }
-        )
-
-    if not candidates:
-        return 0
-
-    candidate_links = [item["link"] for item in candidates]
-    existing_links = {
-        row[0]
-        for row in db.query(Articles.link)
-        .filter(Articles.link.in_(candidate_links))
-        .all()
-    }
-    to_insert = [item for item in candidates if item["link"] not in existing_links]
-
-    if not to_insert:
-        return 0
+    if isinstance(title, str) and " - " in title:
+        candidate = title.rsplit(" - ", 1)[-1].strip()
+        if candidate and len(candidate) <= 60:
+            return candidate
 
     try:
-        db.add_all([Articles(**item) for item in to_insert])
-        db.commit()
-        return len(to_insert)
-    except IntegrityError:
-        # Handle concurrent inserts racing on the unique link constraint via savepoints.
-        db.rollback()
-        saved_count = 0
-        for item in to_insert:
-            try:
-                with db.begin_nested():
-                    db.add(Articles(**item))
-                    db.flush()
-                saved_count += 1
-            except IntegrityError:
-                continue
-        db.commit()
-        return saved_count
+        host = (urlparse(link).hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        if host and host != "news.google.com":
+            return host
+    except ValueError:
+        pass
+    return None
 
 
-def _collect_missing_image_links(entries: list[Any]) -> list[str]:
-    """Return unique candidate links from entries for optional background image backfill."""
-    links: list[str] = []
-    seen: set[str] = set()
-    for entry in entries:
+def _published_sort_timestamp(published: str | None) -> float:
+    if not published:
+        return float("-inf")
+    try:
+        dt = datetime.fromisoformat(published.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return float("-inf")
+
+
+def _prepare_rss_articles(entries: list[Any]) -> list[dict[str, Any]]:
+    """Convert raw RSS entries into deduplicated, newest-first article payloads."""
+    seen_keys: set[str] = set()
+    prepared: list[tuple[float, int, dict[str, Any]]] = []
+
+    for idx, entry in enumerate(entries):
         raw_link = _entry_get(entry, "link")
         link = raw_link.strip() if isinstance(raw_link, str) else None
-        if not link or link in seen:
+        if not link:
             continue
-        seen.add(link)
-        links.append(link)
-    return links
+        canonical = canonicalize_article_url(link) or link
+        if link in seen_keys or canonical in seen_keys:
+            continue
+        seen_keys.add(link)
+        seen_keys.add(canonical)
+
+        title = _entry_get(entry, "title", "") or ""
+        content = _entry_get(entry, "summary") or _entry_get(entry, "description") or ""
+        published = _normalize_published_date(entry)
+        rss_img_url = _extract_image_url(entry, content)
+        cached_img = None if rss_img_url else _rss_image_cache.get_many([link]).get(link)
+
+        item = {
+            "id": None,
+            "title": title,
+            "link": link,
+            "published": published,
+            "content": content,
+            "img_url": rss_img_url or cached_img,
+            "source": _extract_source_name(entry, title, link),
+        }
+        prepared.append((_published_sort_timestamp(published), -idx, item))
+
+    prepared.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+    return [pair[2] for pair in prepared]
 
 
-def _is_rss_cached(query_key: str) -> bool:
-    now = time.monotonic()
-    with _rss_cache_lock:
-        expires_at = _rss_query_cache.get(query_key)
-        if expires_at is None:
-            return False
-        if now >= expires_at:
-            _rss_query_cache.pop(query_key, None)
-            return False
-        return True
+def _refresh_rss_feed_sync(
+    cache_key: str,
+    rss_url: str,
+    *,
+    enrich_in_background: bool = False,
+) -> tuple[bool, float, float]:
+    """Fetch and parse an RSS feed into the cache; preserve stale data on error."""
+    try:
+        feed, request_ms, parse_ms = _fetch_and_parse_rss(rss_url)
+        entries = list(_entry_get(feed, "entries", []) or [])
+        bozo = bool(_entry_get(feed, "bozo", False))
+
+        if bozo and not entries:
+            exc = _entry_get(feed, "bozo_exception")
+            logger.warning("RSS feed fetch/parse failed for key=%r: %s", cache_key, exc)
+            _rss_feed_cache.mark_refresh_failed(cache_key, str(exc or "RSS fetch failed"))
+            return False, request_ms, parse_ms
+
+        items = _prepare_rss_articles(entries)
+        if not items and bozo:
+            _rss_feed_cache.mark_refresh_failed(cache_key, "RSS returned empty bozo feed")
+            return False, request_ms, parse_ms
+
+        _rss_feed_cache.set_items(cache_key, items)
+        if enrich_in_background:
+            missing_links = [
+                item["link"]
+                for item in items
+                if not item.get("img_url")
+                and isinstance(item.get("link"), str)
+                and not is_negatively_cached(item["link"])
+            ][:20]
+            if missing_links:
+                _rss_image_executor.submit(_enrich_rss_images, None, missing_links)
+        return True, request_ms, parse_ms
+    except Exception as exc:
+        logger.warning("Unexpected RSS refresh failure for key=%r: %s", cache_key, exc)
+        _rss_feed_cache.mark_refresh_failed(cache_key, str(exc))
+        return False, 0.0, 0.0
 
 
-def _mark_rss_cached(query_key: str) -> None:
-    now = time.monotonic()
-    with _rss_cache_lock:
-        if len(_rss_query_cache) >= _RSS_CACHE_MAX_SIZE:
-            oldest = next(iter(_rss_query_cache), None)
-            if oldest is not None:
-                _rss_query_cache.pop(oldest, None)
-        _rss_query_cache[query_key] = now + _RSS_CACHE_TTL_SECONDS
+def _get_feed_items_swr(
+    cache_key: str,
+    rss_url: str,
+    background_tasks: BackgroundTasks,
+) -> tuple[list[dict[str, Any]], bool, bool, float, float]:
+    """Return (items, cached, stale, rss_request_ms, rss_parse_ms) with SWR."""
+    lookup = _rss_feed_cache.get(cache_key)
+    if lookup is not None and lookup.items:
+        if lookup.refresh_needed and _rss_feed_cache.try_start_refresh(cache_key):
+            background_tasks.add_task(
+                _refresh_rss_feed_sync,
+                cache_key,
+                rss_url,
+                enrich_in_background=True,
+            )
+        return lookup.items, True, lookup.is_stale, 0.0, 0.0
+
+    ok, request_ms, parse_ms = _refresh_rss_feed_sync(cache_key, rss_url)
+    after = _rss_feed_cache.get(cache_key)
+    if after is not None and after.items:
+        return after.items, False, (not ok), request_ms, parse_ms
+
+    return [], False, (not ok), request_ms, parse_ms
 
 
-def _backfill_missing_images(session_factory: sessionmaker, links: list[str]) -> None:
-    """Background task to populate missing img_url values without blocking /search."""
+def _enrich_rss_images(
+    session_factory: sessionmaker | None, links: list[str]
+) -> None:
+    """Background Open Graph enrichment with canonical dedup and incremental cache updates."""
     if not links:
         return
 
-    link_priority = {link: idx for idx, link in enumerate(links)}
-    db = session_factory()
-    try:
-        rows = (
-            db.query(Articles.id, Articles.link)
-            .filter(Articles.link.in_(links), Articles.img_url.is_(None))
-            .all()
-        )
-        rows.sort(key=lambda row: link_priority.get(row.link, len(link_priority)))
-        missing_map = {
-            row.id: row.link for row in rows[:20] if row.id is not None and row.link
-        }
-    except SQLAlchemyError:
-        db.rollback()
-        logger.exception("Database error loading articles for background img_url backfill")
-        db.close()
+    cached_existing = _rss_image_cache.get_many(links)
+    eligible_links = [
+        link
+        for link in links
+        if link not in cached_existing and not is_negatively_cached(link)
+    ]
+    pending_links = _rss_image_cache.try_claim_links(eligible_links, limit=20)
+    if not pending_links:
         return
+
+    extracted: dict[str, str] = {}
+    streamed_links: set[str] = set()
+
+    def _on_single_image(link: str, img_url: str | None) -> None:
+        streamed_links.add(link)
+        _rss_image_cache.finish_link(link, img_url)
+        if img_url:
+            _rss_feed_cache.update_item_image(link, img_url)
+
+    try:
+        if getattr(fetch_opengraph_images_batch, "__module__", "") == "image_extractor":
+            extracted = fetch_opengraph_images_batch(
+                {link: link for link in pending_links},
+                on_result=_on_single_image,
+            )
+        else:
+            extracted = fetch_opengraph_images_batch(
+                {link: link for link in pending_links}
+            )
+            for link in pending_links:
+                img_url = extracted.get(link)
+                streamed_links.add(link)
+                _rss_image_cache.finish_link(link, img_url)
+                if img_url:
+                    _rss_feed_cache.update_item_image(link, img_url)
     finally:
-        # Release the DB connection before performing external HTTP fetches.
-        db.close()
+        unsettled = [link for link in pending_links if link not in streamed_links]
+        if unsettled:
+            _rss_image_cache.release_links(unsettled)
 
-    if not missing_map:
+    if not extracted or session_factory is None:
         return
 
-    extracted = fetch_opengraph_images_batch(missing_map)
-    if not extracted:
-        return
-
+    # Best-effort sync to any already-stored on-demand Articles rows; never insert new rows.
     db = session_factory()
     try:
-        for article_id, img_url in extracted.items():
+        for link, img_url in extracted.items():
+            canonical = canonicalize_article_url(link)
+            lookup_links = [link] if not canonical or canonical == link else [link, canonical]
             db.query(Articles).filter(
-                Articles.id == article_id, Articles.img_url.is_(None)
+                Articles.link.in_(lookup_links), Articles.img_url.is_(None)
             ).update({"img_url": img_url}, synchronize_session=False)
         db.commit()
-        logger.info("Background backfill committed %d img_url updates", len(extracted))
     except SQLAlchemyError:
         db.rollback()
-        logger.exception("Database error during background img_url backfill")
+        logger.debug("Skipped DB img_url sync during background RSS enrichment", exc_info=True)
     finally:
         db.close()
+
+
+def _overlay_cached_images(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    missing_links = [
+        item["link"]
+        for item in items
+        if not item.get("img_url") and isinstance(item.get("link"), str)
+    ]
+    if not missing_links:
+        return [dict(item) for item in items]
+
+    cached_imgs = _rss_image_cache.get_many(missing_links)
+    enriched: list[dict[str, Any]] = []
+    for item in items:
+        copy = dict(item)
+        if not copy.get("img_url") and copy.get("link") in cached_imgs:
+            copy["img_url"] = cached_imgs[copy["link"]]
+        enriched.append(copy)
+    return enriched
 
 
 def _fetch_and_parse_rss(rss_url: str) -> tuple[Any, float, float]:
@@ -412,6 +573,65 @@ def _fetch_and_parse_rss(rss_url: str) -> tuple[Any, float, float]:
     return feed, request_ms, parse_ms
 
 
+def _schedule_rss_image_enrichment(
+    background_tasks: BackgroundTasks,
+    db: Session,
+    page_items: list[dict[str, Any]],
+    all_items: list[dict[str, Any]],
+) -> None:
+    page_links = [
+        item["link"]
+        for item in page_items
+        if not item.get("img_url") and item.get("link")
+    ]
+    page_link_set = {item.get("link") for item in page_items if item.get("link")}
+    off_page_links = [
+        item["link"]
+        for item in all_items
+        if not item.get("img_url")
+        and item.get("link")
+        and item.get("link") not in page_link_set
+    ]
+    backfill_links = list(dict.fromkeys([*page_links, *off_page_links]))
+    if backfill_links:
+        session_factory = sessionmaker(
+            bind=db.get_bind(),
+            autoflush=False,
+            autocommit=False,
+            expire_on_commit=False,
+        )
+        background_tasks.add_task(_enrich_rss_images, session_factory, backfill_links)
+
+
+@app.get("/homepage", response_model=SearchResponse)
+def homepage(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    skip: int = Query(0, ge=0, description="Number of articles to skip"),
+    limit: int = Query(
+        15, ge=1, le=100, description="Maximum number of articles to return"
+    ),
+    db: Session = Depends(get_db),
+):
+    check_rate_limit("homepage", get_client_ip(request), limit=60, window_seconds=60.0)
+    all_items, from_cache, is_stale, _, _ = _get_feed_items_swr(
+        _HOMEPAGE_CACHE_KEY, _HOMEPAGE_RSS_URL, background_tasks
+    )
+    page_items = _overlay_cached_images(all_items[skip : skip + limit])
+    _schedule_rss_image_enrichment(background_tasks, db, page_items, all_items)
+
+    return {
+        "query": "Top Stories",
+        "new_articles_saved": 0,
+        "total_articles": len(all_items),
+        "skip": skip,
+        "limit": limit,
+        "articles": page_items,
+        "stale": is_stale,
+        "cached": from_cache,
+    }
+
+
 @app.get("/search", response_model=SearchResponse)
 def search(
     request: Request,
@@ -431,41 +651,41 @@ def search(
             status_code=422, detail="Query parameter must not be empty or whitespace."
         )
 
-    cache_key = cleaned_query.lower()
-    rss_cache_hit = _is_rss_cached(cache_key)
-    rss_request_ms = 0.0
-    rss_parse_ms = 0.0
-    dedup_save_ms = 0.0
-    entries: list[Any] = []
-    saved_article = 0
+    cache_key = f"query:{cleaned_query.lower()}"
+    rss_url = f"https://news.google.com/rss/search?q={quote(cleaned_query)}"
+    all_items, from_cache, is_stale, rss_request_ms, rss_parse_ms = _get_feed_items_swr(
+        cache_key, rss_url, background_tasks
+    )
 
-    if not rss_cache_hit:
-        rss_url = f"https://news.google.com/rss/search?q={quote(cleaned_query)}"
-        feed, rss_request_ms, rss_parse_ms = _fetch_and_parse_rss(rss_url)
-        entries = list(_entry_get(feed, "entries", []) or [])
-        bozo = bool(_entry_get(feed, "bozo", False))
+    if all_items or not is_stale:
+        page_items = _overlay_cached_images(all_items[skip : skip + limit])
+        _schedule_rss_image_enrichment(background_tasks, db, page_items, all_items)
+        total_ms = (time.perf_counter() - t_total0) * 1000.0
+        logger.info(
+            "SEARCH_PROFILE query=%r skip=%d limit=%d cache_hit=%s stale=%s total=%d | "
+            "rss_request_ms=%.1f rss_parse_ms=%.1f total_ms=%.1f",
+            cleaned_query,
+            skip,
+            limit,
+            from_cache,
+            is_stale,
+            len(all_items),
+            rss_request_ms,
+            rss_parse_ms,
+            total_ms,
+        )
+        return {
+            "query": cleaned_query,
+            "new_articles_saved": 0,
+            "total_articles": len(all_items),
+            "skip": skip,
+            "limit": limit,
+            "articles": page_items,
+            "stale": is_stale,
+            "cached": from_cache,
+        }
 
-        if bozo and not entries:
-            logger.warning(
-                "RSS feed parse issue for query=%r: %s",
-                cleaned_query,
-                _entry_get(feed, "bozo_exception"),
-            )
-
-        t_save0 = time.perf_counter()
-        try:
-            saved_article = _save_new_articles(db, entries)
-        except SQLAlchemyError as exc:
-            db.rollback()
-            logger.exception("Database error while saving articles for query=%r", cleaned_query)
-            raise HTTPException(
-                status_code=500, detail="Database error while saving articles."
-            ) from exc
-        dedup_save_ms = (time.perf_counter() - t_save0) * 1000.0
-
-        if not (bozo and not entries):
-            _mark_rss_cached(cache_key)
-
+    # Resilience fallback: if RSS fails and cache is cold, fall back to saved DB articles.
     escaped_query = (
         cleaned_query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     )
@@ -478,7 +698,6 @@ def search(
         )
         total_count_col = func.count().over().label("total_count")
 
-        t_fetch0 = time.perf_counter()
         rows = (
             db.query(Articles, total_count_col)
             .filter(filter_expr)
@@ -487,8 +706,6 @@ def search(
             .limit(limit)
             .all()
         )
-        db_query_ms = (time.perf_counter() - t_fetch0) * 1000.0
-
         articles = [row[0] for row in rows]
         if rows:
             total_articles = int(rows[0][1])
@@ -498,102 +715,125 @@ def search(
             total_articles = 0
     except SQLAlchemyError as exc:
         db.rollback()
-        logger.exception("Database error while querying articles for query=%r", cleaned_query)
+        logger.exception("Database fallback error while querying articles for query=%r", cleaned_query)
         raise HTTPException(
             status_code=500, detail="Database error while retrieving articles."
         ) from exc
 
-    # Enrich missing images asynchronously after returning search results immediately.
-    page_missing_links = [
-        article.link for article in articles if not article.img_url and article.link
-    ]
-    off_page_links = [
-        link
-        for link in _collect_missing_image_links(entries)
-        if link not in {article.link for article in articles if article.link}
-    ]
-    backfill_links = list(dict.fromkeys([*page_missing_links, *off_page_links]))
-    if backfill_links:
-        session_factory = sessionmaker(
-            bind=db.get_bind(),
-            autoflush=False,
-            autocommit=False,
-            expire_on_commit=False,
-        )
-        background_tasks.add_task(
-            _backfill_missing_images, session_factory, backfill_links
-        )
-
-    total_ms = (time.perf_counter() - t_total0) * 1000.0
-    logger.info(
-        "SEARCH_PROFILE query=%r skip=%d limit=%d cache_hit=%s entries=%d saved=%d total=%d | "
-        "rss_request_ms=%.1f rss_parse_ms=%.1f dedup_save_ms=%.1f "
-        "db_query_ms=%.1f total_ms=%.1f",
-        cleaned_query,
-        skip,
-        limit,
-        rss_cache_hit,
-        len(entries),
-        saved_article,
-        total_articles,
-        rss_request_ms,
-        rss_parse_ms,
-        dedup_save_ms,
-        db_query_ms,
-        total_ms,
-    )
-
     return {
         "query": cleaned_query,
-        "new_articles_saved": saved_article,
+        "new_articles_saved": 0,
         "total_articles": total_articles,
         "skip": skip,
         "limit": limit,
         "articles": articles,
+        "stale": True,
+        "cached": False,
     }
 
 
 @app.get("/articles/images", response_model=ArticleImagesResponse)
 def get_article_images(
-    ids: str = Query(..., min_length=1, max_length=2000, description="Comma-separated article IDs"),
+    ids: Optional[str] = Query(default=None, max_length=2000, description="Comma-separated article IDs"),
+    links: Optional[list[str]] = Query(default=None, description="Article URLs to check for enriched images"),
     db: Session = Depends(get_db),
 ):
-    raw_parts = [part.strip() for part in ids.split(",") if part.strip()]
-    if not raw_parts or len(raw_parts) > 100:
+    images_by_id: dict[str, str] = {}
+    images_by_link: dict[str, str] = {}
+    pending_links: list[str] = []
+    failed_links: list[str] = []
+
+    if not ids and not links:
         raise HTTPException(
             status_code=422,
-            detail="Provide between 1 and 100 comma-separated article IDs.",
+            detail="Provide article ids or links.",
         )
 
-    try:
-        article_ids = list(dict.fromkeys(int(part) for part in raw_parts))
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=422, detail="Article IDs must be valid integers."
-        ) from exc
+    if ids:
+        raw_parts = [part.strip() for part in ids.split(",") if part.strip()]
+        if not raw_parts or len(raw_parts) > 100:
+            raise HTTPException(
+                status_code=422,
+                detail="Provide between 1 and 100 comma-separated article IDs.",
+            )
+        try:
+            article_ids = list(dict.fromkeys(int(part) for part in raw_parts))
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422, detail="Article IDs must be valid integers."
+            ) from exc
+        if any(aid <= 0 for aid in article_ids):
+            raise HTTPException(
+                status_code=422, detail="Article IDs must be positive integers."
+            )
+        try:
+            rows = (
+                db.query(Articles.id, Articles.img_url)
+                .filter(Articles.id.in_(article_ids), Articles.img_url.isnot(None))
+                .all()
+            )
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.exception("Database error while loading article images")
+            raise HTTPException(
+                status_code=500, detail="Database error while loading article images."
+            ) from exc
+        images_by_id = {
+            str(row.id): row.img_url for row in rows if row.id is not None and row.img_url
+        }
 
-    if any(aid <= 0 for aid in article_ids):
-        raise HTTPException(
-            status_code=422, detail="Article IDs must be positive integers."
-        )
+    if links:
+        cleaned_links = [
+            item.strip() for item in links if isinstance(item, str) and item.strip()
+        ][:100]
+        if cleaned_links:
+            images_by_link = _rss_image_cache.get_many(cleaned_links)
+            missing_db_links = [l for l in cleaned_links if l not in images_by_link]
+            if missing_db_links:
+                canonical_to_raw: dict[str, list[str]] = {}
+                query_links: list[str] = []
+                for raw_link in missing_db_links:
+                    query_links.append(raw_link)
+                    canonical = canonicalize_article_url(raw_link)
+                    if canonical and canonical != raw_link:
+                        query_links.append(canonical)
+                        canonical_to_raw.setdefault(canonical, []).append(raw_link)
+                unique_query_links = list(dict.fromkeys(query_links))
+                try:
+                    db_rows = (
+                        db.query(Articles.link, Articles.img_url)
+                        .filter(
+                            Articles.link.in_(unique_query_links),
+                            Articles.img_url.isnot(None),
+                        )
+                        .all()
+                    )
+                    missing_set = set(missing_db_links)
+                    for row in db_rows:
+                        if not row.link or not row.img_url:
+                            continue
+                        if row.link in missing_set:
+                            images_by_link[row.link] = row.img_url
+                        for raw_link in canonical_to_raw.get(row.link, ()):
+                            images_by_link.setdefault(raw_link, row.img_url)
+                except SQLAlchemyError:
+                    db.rollback()
+                    logger.debug("Skipped DB link image check", exc_info=True)
 
-    try:
-        rows = (
-            db.query(Articles.id, Articles.img_url)
-            .filter(Articles.id.in_(article_ids), Articles.img_url.isnot(None))
-            .all()
-        )
-    except SQLAlchemyError as exc:
-        db.rollback()
-        logger.exception("Database error while loading article images")
-        raise HTTPException(
-            status_code=500, detail="Database error while loading article images."
-        ) from exc
+            still_missing = [l for l in cleaned_links if l not in images_by_link]
+            if still_missing:
+                in_flight = _rss_image_cache.get_in_flight(still_missing)
+                for raw_link in still_missing:
+                    if raw_link in in_flight:
+                        pending_links.append(raw_link)
+                    elif is_negatively_cached(raw_link):
+                        failed_links.append(raw_link)
 
     return {
-        "images": {
-            row.id: row.img_url for row in rows if row.id is not None and row.img_url
-        }
+        "images": images_by_id,
+        "images_by_link": images_by_link,
+        "pending_links": pending_links,
+        "failed_links": failed_links,
     }
 
 
@@ -605,15 +845,27 @@ def _serialize_analysis(record: ArticleAnalysis, cached: bool) -> dict[str, Any]
     except json.JSONDecodeError:
         indicators = []
 
+    status_val = record.status or "completed"
+    is_political = (
+        bool(record.bias_leaning and record.bias_leaning_score is not None)
+        if status_val == "completed"
+        else None
+    )
+
     return {
         "article_id": record.article_id,
+        "status": status_val,
         "summary": record.summary,
+        "is_political": is_political,
         "bias_leaning": record.bias_leaning,
         "bias_leaning_score": record.bias_leaning_score,
         "bias_score": record.bias_score,
         "bias_explanation": record.bias_explanation,
         "key_indicators": indicators,
         "analysis_source": record.analysis_source,
+        "analysis_version": record.analysis_version or ANALYSIS_VERSION,
+        "model_name": record.model_name,
+        "error_message": record.error_message,
         "cached": cached,
     }
 
@@ -787,6 +1039,8 @@ def remove_api_key(
 
 _ensured_analysis_binds: set[int] = set()
 _analysis_table_lock = threading.Lock()
+_active_analysis_jobs: set[int] = set()
+_analysis_jobs_lock = threading.Lock()
 
 
 def _ensure_analysis_table_once(db: Session) -> None:
@@ -801,50 +1055,345 @@ def _ensure_analysis_table_once(db: Session) -> None:
         _ensured_analysis_binds.add(bind_id)
 
 
-def _persist_article_analysis(
-    session_factory: sessionmaker,
-    article_id: int,
-    result: dict[str, Any],
-    analysis_source: str,
-) -> None:
-    """Save or update generated AI analysis in the database asynchronously."""
-    indicators_json = json.dumps(result["key_indicators"])
-    db = session_factory()
-    try:
-        existing = (
-            db.query(ArticleAnalysis)
-            .filter(ArticleAnalysis.article_id == article_id)
-            .first()
+def _require_user_api_key(current_user: User) -> str:
+    user_api_key = decrypt_api_key(current_user.google_api_key) or ""
+    if not user_api_key:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No Google API key configured for your account. Add your Google API key in your profile menu to analyze articles.",
         )
-        if existing is not None:
-            existing.summary = result["summary"]
-            existing.bias_leaning = result["bias_leaning"]
-            existing.bias_leaning_score = result["bias_leaning_score"]
-            existing.bias_score = result["bias_score"]
-            existing.bias_explanation = result["bias_explanation"]
-            existing.key_indicators = indicators_json
-            existing.analysis_source = analysis_source
-        else:
-            db.add(
-                ArticleAnalysis(
-                    article_id=article_id,
-                    summary=result["summary"],
-                    bias_leaning=result["bias_leaning"],
-                    bias_leaning_score=result["bias_leaning_score"],
-                    bias_score=result["bias_score"],
-                    bias_explanation=result["bias_explanation"],
-                    key_indicators=indicators_json,
-                    analysis_source=analysis_source,
-                )
-            )
+    try:
+        return _clean_google_api_key(user_api_key)
+    except HTTPException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Saved Google API key format is invalid. Please re-save a clean API key in your profile menu.",
+        ) from exc
+
+
+def _get_or_create_article_on_demand(
+    db: Session, payload: ArticleAnalyzeRequest
+) -> Articles:
+    raw_link = payload.link.strip()
+    if not is_valid_public_image_url(raw_link):
+        raise HTTPException(
+            status_code=422, detail="Please provide a valid public HTTP/HTTPS article link."
+        )
+
+    canonical_link = canonicalize_article_url(raw_link) or raw_link
+    lookup_links = list(dict.fromkeys([raw_link, canonical_link]))
+    safe_img = _normalize_image_url(payload.img_url) if payload.img_url else None
+    normalized_published = (
+        _normalize_published_date({"published": payload.published})
+        if payload.published
+        else None
+    )
+
+    existing = (
+        db.query(Articles).filter(Articles.link.in_(lookup_links)).first()
+    )
+    if existing is not None:
+        updated = False
+        if safe_img and not existing.img_url:
+            existing.img_url = safe_img
+            updated = True
+        if payload.content and not existing.content:
+            existing.content = payload.content
+            updated = True
+        if updated:
+            db.commit()
+            db.refresh(existing)
+        return existing
+
+    stored_link = canonical_link if len(canonical_link) <= 2048 else raw_link
+    article = Articles(
+        title=(payload.title or "").strip(),
+        link=stored_link,
+        published=normalized_published,
+        content=payload.content or "",
+        img_url=safe_img or _rss_image_cache.get_many([raw_link]).get(raw_link),
+    )
+    try:
+        db.add(article)
         db.commit()
+        db.refresh(article)
+        return article
     except IntegrityError:
         db.rollback()
+        concurrent = (
+            db.query(Articles).filter(Articles.link.in_(lookup_links)).first()
+        )
+        if concurrent is not None:
+            return concurrent
+        raise HTTPException(
+            status_code=500, detail="Database error while storing article."
+        )
+
+
+def _run_article_analysis_job(
+    session_factory: sessionmaker,
+    article_id: int,
+    user_api_key: str,
+) -> None:
+    """Background worker extracting full text, running Gemini once, and saving status."""
+    db = session_factory()
+    try:
+        article = db.query(Articles).filter(Articles.id == article_id).first()
+        if article is None:
+            return
+        article_link = article.link
+        article_title = article.title
+        article_content = article.content
     except SQLAlchemyError:
         db.rollback()
-        logger.exception("Database error saving analysis for article id=%s", article_id)
+        logger.exception("Failed loading article id=%s for background analysis", article_id)
+        return
     finally:
         db.close()
+
+    t_total0 = time.perf_counter()
+    try:
+        t_fetch0 = time.perf_counter()
+        article_text, analysis_source = fetch_article_text_for_analysis(
+            article_link, article_title, article_content
+        )
+        fetch_text_ms = (time.perf_counter() - t_fetch0) * 1000.0
+
+        t_gemini0 = time.perf_counter()
+        result = analyze_article_with_gemini(
+            title=article_title,
+            article_text=article_text,
+            analysis_source=analysis_source,
+            api_key=user_api_key,
+        )
+        gemini_ms = (time.perf_counter() - t_gemini0) * 1000.0
+        total_ms = (time.perf_counter() - t_total0) * 1000.0
+        logger.info(
+            "ANALYZE_PROFILE article_id=%s source=%s chars=%d | fetch_text_ms=%.1f gemini_ms=%.1f total_ms=%.1f",
+            article_id,
+            analysis_source,
+            len(article_text or ""),
+            fetch_text_ms,
+            gemini_ms,
+            total_ms,
+        )
+
+        indicators_json = json.dumps(result["key_indicators"])
+        model_name = get_active_gemini_model()
+        now = datetime.now(timezone.utc)
+
+        db = session_factory()
+        try:
+            if analysis_source == "full_article" and article_text:
+                db_article = db.query(Articles).filter(Articles.id == article_id).first()
+                if db_article is not None and len(article_text) > len(db_article.content or ""):
+                    db_article.content = article_text
+
+            record = (
+                db.query(ArticleAnalysis)
+                .filter(ArticleAnalysis.article_id == article_id)
+                .first()
+            )
+            if record is None:
+                record = ArticleAnalysis(article_id=article_id)
+                db.add(record)
+
+            record.status = "completed"
+            record.analysis_version = ANALYSIS_VERSION
+            record.model_name = model_name
+            record.error_message = None
+            record.summary = result["summary"]
+            record.bias_leaning = result["bias_leaning"]
+            record.bias_leaning_score = result["bias_leaning_score"]
+            record.bias_score = result["bias_score"]
+            record.bias_explanation = result["bias_explanation"]
+            record.key_indicators = indicators_json
+            record.analysis_source = analysis_source
+            record.updated_at = now
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+            logger.exception("Database error saving completed analysis for id=%s", article_id)
+        finally:
+            db.close()
+    except Exception as exc:
+        error_msg = str(exc).strip() or "Failed to generate AI analysis."
+        logger.warning("Background analysis failed for article id=%s: %s", article_id, error_msg)
+        db = session_factory()
+        try:
+            record = (
+                db.query(ArticleAnalysis)
+                .filter(ArticleAnalysis.article_id == article_id)
+                .first()
+            )
+            if record is not None:
+                record.status = "failed"
+                record.error_message = error_msg[:500]
+                record.updated_at = datetime.now(timezone.utc)
+                db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+        finally:
+            db.close()
+    finally:
+        with _analysis_jobs_lock:
+            _active_analysis_jobs.discard(article_id)
+
+
+def _is_pending_fresh(record: ArticleAnalysis | None) -> bool:
+    if record is None or record.status != "pending":
+        return False
+    if record.article_id in _active_analysis_jobs:
+        return True
+    updated = record.updated_at
+    if updated is None:
+        return False
+    if updated.tzinfo is None:
+        updated = updated.replace(tzinfo=timezone.utc)
+    age_seconds = (datetime.now(timezone.utc) - updated).total_seconds()
+    return age_seconds < _PENDING_STALE_SECONDS
+
+
+def _start_or_reuse_analysis(
+    db: Session,
+    background_tasks: BackgroundTasks,
+    article: Articles,
+    current_user: User,
+    force: bool,
+) -> JSONResponse:
+    existing = (
+        db.query(ArticleAnalysis)
+        .filter(ArticleAnalysis.article_id == article.id)
+        .first()
+    )
+
+    if (
+        existing is not None
+        and existing.status == "completed"
+        and (existing.analysis_version or 1) == ANALYSIS_VERSION
+        and existing.summary
+        and not force
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content=_serialize_analysis(existing, cached=True),
+        )
+
+    if _is_pending_fresh(existing):
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=_serialize_analysis(existing, cached=False),
+        )
+
+    user_api_key = _require_user_api_key(current_user)
+
+    now = datetime.now(timezone.utc)
+    model_name = get_active_gemini_model()
+
+    with _analysis_jobs_lock:
+        if article.id in _active_analysis_jobs:
+            if existing is not None:
+                return JSONResponse(
+                    status_code=status.HTTP_202_ACCEPTED,
+                    content=_serialize_analysis(existing, cached=False),
+                )
+        try:
+            if existing is None:
+                record = ArticleAnalysis(
+                    article_id=article.id,
+                    status="pending",
+                    analysis_version=ANALYSIS_VERSION,
+                    model_name=model_name,
+                    error_message=None,
+                    key_indicators="[]",
+                    analysis_source="rss_snippet",
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(record)
+            else:
+                existing.status = "pending"
+                existing.analysis_version = ANALYSIS_VERSION
+                existing.model_name = model_name
+                existing.error_message = None
+                existing.updated_at = now
+                record = existing
+            db.commit()
+            db.refresh(record)
+        except IntegrityError:
+            db.rollback()
+            concurrent = (
+                db.query(ArticleAnalysis)
+                .filter(ArticleAnalysis.article_id == article.id)
+                .first()
+            )
+            if concurrent is not None:
+                code = (
+                    status.HTTP_200_OK
+                    if concurrent.status == "completed"
+                    else status.HTTP_202_ACCEPTED
+                )
+                return JSONResponse(
+                    status_code=code,
+                    content=_serialize_analysis(
+                        concurrent, cached=(concurrent.status == "completed")
+                    ),
+                )
+            raise HTTPException(
+                status_code=500, detail="Database error initiating analysis."
+            )
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.exception("Database error initiating analysis for article id=%s", article.id)
+            raise HTTPException(
+                status_code=500, detail="Database error initiating analysis."
+            ) from exc
+
+        _active_analysis_jobs.add(article.id)
+
+    session_factory = sessionmaker(
+        bind=db.get_bind(),
+        autoflush=False,
+        autocommit=False,
+        expire_on_commit=False,
+    )
+    background_tasks.add_task(
+        _run_article_analysis_job, session_factory, article.id, user_api_key
+    )
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content=_serialize_analysis(record, cached=False),
+    )
+
+
+@app.post("/articles/analyze", response_model=ArticleAnalysisResponse)
+def analyze_article_on_demand(
+    payload: ArticleAnalyzeRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    check_rate_limit("analyze", str(current_user.id), limit=20, window_seconds=60.0)
+
+    try:
+        _ensure_analysis_table_once(db)
+        article = _get_or_create_article_on_demand(db, payload)
+    except HTTPException:
+        raise
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error storing article for on-demand analysis")
+        raise HTTPException(
+            status_code=500, detail="Database error while preparing article."
+        ) from exc
+
+    return _start_or_reuse_analysis(
+        db=db,
+        background_tasks=background_tasks,
+        article=article,
+        current_user=current_user,
+        force=payload.force,
+    )
 
 
 @app.post("/articles/{article_id}/analyze", response_model=ArticleAnalysisResponse)
@@ -856,77 +1405,396 @@ def analyze_article(
     current_user: User = Depends(get_current_user),
 ):
     check_rate_limit("analyze", str(current_user.id), limit=20, window_seconds=60.0)
-    user_api_key = decrypt_api_key(current_user.google_api_key) or ""
-    if not user_api_key:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="No Google API key configured for your account. Add your Google API key in your profile menu to analyze articles.",
-        )
-    try:
-        user_api_key = _clean_google_api_key(user_api_key)
-    except HTTPException as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Saved Google API key format is invalid. Please re-save a clean API key in your profile menu.",
-        ) from exc
 
     try:
         _ensure_analysis_table_once(db)
-        row = (
-            db.query(Articles, ArticleAnalysis)
-            .outerjoin(ArticleAnalysis, ArticleAnalysis.article_id == Articles.id)
-            .filter(Articles.id == article_id)
-            .first()
-        )
+        article = db.query(Articles).filter(Articles.id == article_id).first()
     except SQLAlchemyError as exc:
         db.rollback()
-        logger.exception("Database error loading article/analysis id=%s", article_id)
+        logger.exception("Database error loading article id=%s", article_id)
         raise HTTPException(
             status_code=500, detail="Database error while loading article."
         ) from exc
 
-    if row is None:
+    if article is None:
         raise HTTPException(status_code=404, detail="Article not found.")
 
-    article, existing = row
-
-    t_total0 = time.perf_counter()
-    if existing is not None and not force:
-        return _serialize_analysis(existing, cached=True)
-
-    t_fetch0 = time.perf_counter()
-    article_text, analysis_source = fetch_article_text_for_analysis(
-        article.link, article.title, article.content
+    return _start_or_reuse_analysis(
+        db=db,
+        background_tasks=background_tasks,
+        article=article,
+        current_user=current_user,
+        force=force,
     )
-    fetch_text_ms = (time.perf_counter() - t_fetch0) * 1000.0
 
-    t_gemini0 = time.perf_counter()
+
+@app.get("/articles/{article_id}/analysis", response_model=ArticleAnalysisResponse)
+def get_article_analysis_status(
+    article_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _ = current_user
     try:
-        result = analyze_article_with_gemini(
-            title=article.title,
-            article_text=article_text,
-            analysis_source=analysis_source,
+        _ensure_analysis_table_once(db)
+        record = (
+            db.query(ArticleAnalysis)
+            .filter(ArticleAnalysis.article_id == article_id)
+            .first()
+        )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error loading analysis status for id=%s", article_id)
+        raise HTTPException(
+            status_code=500, detail="Database error while loading analysis status."
+        ) from exc
+
+    if record is None:
+        raise HTTPException(status_code=404, detail="Article analysis not found.")
+
+    return _serialize_analysis(record, cached=(record.status == "completed"))
+
+
+_ensured_comparison_binds: set[int] = set()
+_comparison_table_lock = threading.Lock()
+_active_comparison_jobs: set[int] = set()
+_comparison_jobs_lock = threading.Lock()
+
+
+def _ensure_comparison_table_once(db: Session) -> None:
+    bind = db.get_bind()
+    bind_id = id(bind)
+    if bind_id in _ensured_comparison_binds:
+        return
+    with _comparison_table_lock:
+        if bind_id in _ensured_comparison_binds:
+            return
+        ArticleComparison.__table__.create(bind=bind, checkfirst=True)
+        _ensured_comparison_binds.add(bind_id)
+
+
+def _serialize_comparison(record: ArticleComparison, cached: bool) -> dict[str, Any]:
+    try:
+        compared_articles = json.loads(record.compared_articles_json or "[]")
+        if not isinstance(compared_articles, list):
+            compared_articles = []
+    except json.JSONDecodeError:
+        compared_articles = []
+
+    try:
+        comparison_data = json.loads(record.comparison_json or "{}")
+        if not isinstance(comparison_data, dict):
+            comparison_data = {}
+    except json.JSONDecodeError:
+        comparison_data = {}
+
+    raw_hf = comparison_data.get("headline_framing")
+    headline_framing = raw_hf if isinstance(raw_hf, dict) else {"summary": "", "comparisons": []}
+
+    return {
+        "article_id": record.article_id,
+        "status": record.status or "pending",
+        "comparison_version": record.comparison_version or COMPARISON_VERSION,
+        "analysis_version_used": record.analysis_version_used or ANALYSIS_VERSION,
+        "model_name": record.model_name,
+        "error_message": record.error_message,
+        "source_context_mode": record.source_context_mode or "rss_snippet",
+        "compared_urls_hash": record.compared_urls_hash,
+        "compared_articles": compared_articles,
+        "common_facts": comparison_data.get("common_facts") or [],
+        "coverage_differences": comparison_data.get("coverage_differences") or [],
+        "conflicting_claims": comparison_data.get("conflicting_claims") or [],
+        "headline_framing": {
+            "summary": headline_framing.get("summary") or "",
+            "comparisons": headline_framing.get("comparisons") or [],
+        },
+        "missing_context": comparison_data.get("missing_context") or [],
+        "overall_comparison": comparison_data.get("overall_comparison") or "",
+        "cached": cached,
+    }
+
+
+def _is_comparison_pending_fresh(record: ArticleComparison | None) -> bool:
+    if record is None or record.status != "pending":
+        return False
+    if record.article_id in _active_comparison_jobs:
+        return True
+    updated = record.updated_at
+    if updated is None:
+        return False
+    if updated.tzinfo is None:
+        updated = updated.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - updated).total_seconds() < _PENDING_STALE_SECONDS
+
+
+def _rss_search_for_comparison(query_text: str) -> list[dict[str, Any]]:
+    """Query Google News RSS for event comparison, reusing _rss_query_cache when fresh."""
+    cleaned = (query_text or "").strip()
+    if not cleaned:
+        return []
+    cache_key = f"query:{cleaned.lower()}"
+    lookup = _rss_query_cache.get(cache_key)
+    if lookup is not None and lookup.items and lookup.is_fresh:
+        return _overlay_cached_images(lookup.items)
+
+    rss_url = f"https://news.google.com/rss/search?q={quote(cleaned)}"
+    ok, _, _ = _refresh_rss_feed_sync(cache_key, rss_url, enrich_in_background=False)
+    after = _rss_query_cache.get(cache_key)
+    if after is not None and after.items:
+        return _overlay_cached_images(after.items)
+    if not ok:
+        raise RuntimeError(f"RSS discovery failed for query '{cleaned}'.")
+    return []
+
+
+def _run_article_comparison_job(
+    session_factory: sessionmaker,
+    article_id: int,
+    user_api_key: str,
+) -> None:
+    """Background worker discovering related coverage and generating AI comparison."""
+    db = session_factory()
+    try:
+        article = db.query(Articles).filter(Articles.id == article_id).first()
+        if article is None:
+            return
+        source_title = article.title
+        source_link = article.link
+        source_published = article.published
+        source_content = article.content
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("Failed loading article id=%s for comparison", article_id)
+        return
+    finally:
+        db.close()
+
+    try:
+        import comparison_engine as _cmp_eng
+
+        source_text, source_depth = _cmp_eng.fetch_article_text_for_analysis(
+            source_link, source_title, source_content
+        )
+        source_name = _extract_source_name({}, source_title or "", source_link)
+
+        candidates = discover_related_articles(
+            source_title=source_title,
+            source_link=source_link,
+            source_published=source_published,
+            source_content=source_content or source_text,
+            rss_search_fn=_rss_search_for_comparison,
+            raise_on_all_failed=True,
+        )
+
+        # Read-only lookup for any already-saved Articles metadata / cached images
+        existing_db_by_canonical: dict[str, dict[str, Any]] = {}
+        cand_links = [c.get("link") for c in candidates if isinstance(c.get("link"), str)]
+        cached_imgs = _rss_image_cache.get_many(cand_links) if cand_links else {}
+        if cand_links:
+            cand_canonicals = list(
+                dict.fromkeys(canonicalize_article_url(l) or l for l in cand_links)
+            )
+            db = session_factory()
+            try:
+                rows = (
+                    db.query(Articles)
+                    .filter(Articles.link.in_(cand_canonicals))
+                    .all()
+                )
+                for row in rows:
+                    existing_db_by_canonical[row.link] = {
+                        "content": row.content,
+                        "img_url": row.img_url,
+                    }
+            except SQLAlchemyError:
+                db.rollback()
+            finally:
+                db.close()
+
+        hydrated = hydrate_compared_articles(
+            candidates,
+            existing_db_by_canonical=existing_db_by_canonical,
+            cached_img_by_link=cached_imgs,
+        )
+
+        comparison_result = generate_cross_publisher_comparison(
+            source_article={
+                "title": source_title,
+                "link": source_link,
+                "source": source_name,
+                "content_source": source_depth,
+                "text_for_ai": (source_text or "")[:1400],
+            },
+            compared_articles=hydrated,
             api_key=user_api_key,
         )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except ValueError as exc:
-        msg = str(exc)
-        lowered = msg.lower()
-        if "http 400" in lowered or "http 403" in lowered or "api key" in lowered:
-            raise HTTPException(status_code=400, detail=msg) from exc
-        raise HTTPException(status_code=502, detail=msg) from exc
-    gemini_ms = (time.perf_counter() - t_gemini0) * 1000.0
-    total_ms = (time.perf_counter() - t_total0) * 1000.0
-    logger.info(
-        "ANALYZE_PROFILE article_id=%s source=%s chars=%d | fetch_text_ms=%.1f gemini_ms=%.1f total_ms=%.1f",
-        article_id,
-        analysis_source,
-        len(article_text or ""),
-        fetch_text_ms,
-        gemini_ms,
-        total_ms,
+
+        compared_cards = comparison_result["compared_articles"]
+        urls_hash = compute_compared_urls_hash(
+            source_link, [c.get("link", "") for c in compared_cards]
+        )
+        comparison_sections = {
+            "common_facts": comparison_result["common_facts"],
+            "coverage_differences": comparison_result["coverage_differences"],
+            "conflicting_claims": comparison_result["conflicting_claims"],
+            "headline_framing": comparison_result["headline_framing"],
+            "missing_context": comparison_result["missing_context"],
+            "overall_comparison": comparison_result["overall_comparison"],
+        }
+
+        now = datetime.now(timezone.utc)
+        model_name = get_active_gemini_model()
+
+        db = session_factory()
+        try:
+            record = (
+                db.query(ArticleComparison)
+                .filter(ArticleComparison.article_id == article_id)
+                .first()
+            )
+            if record is None:
+                record = ArticleComparison(article_id=article_id)
+                db.add(record)
+
+            record.status = "completed"
+            record.comparison_version = COMPARISON_VERSION
+            record.analysis_version_used = ANALYSIS_VERSION
+            record.model_name = model_name
+            record.error_message = None
+            record.source_context_mode = comparison_result["source_context_mode"]
+            record.compared_urls_hash = urls_hash
+            record.compared_articles_json = json.dumps(compared_cards)
+            record.comparison_json = json.dumps(comparison_sections)
+            record.updated_at = now
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+            logger.exception("Database error saving completed comparison for id=%s", article_id)
+        finally:
+            db.close()
+    except Exception as exc:
+        error_msg = str(exc).strip() or "Failed to generate cross-publisher comparison."
+        logger.warning(
+            "Background comparison failed for article id=%s: %s", article_id, error_msg
+        )
+        db = session_factory()
+        try:
+            record = (
+                db.query(ArticleComparison)
+                .filter(ArticleComparison.article_id == article_id)
+                .first()
+            )
+            if record is not None:
+                record.status = "failed"
+                record.error_message = error_msg[:500]
+                record.updated_at = datetime.now(timezone.utc)
+                db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+        finally:
+            db.close()
+    finally:
+        with _comparison_jobs_lock:
+            _active_comparison_jobs.discard(article_id)
+
+
+def _start_or_reuse_comparison(
+    db: Session,
+    background_tasks: BackgroundTasks,
+    article: Articles,
+    current_user: User,
+    force: bool,
+) -> JSONResponse:
+    existing = (
+        db.query(ArticleComparison)
+        .filter(ArticleComparison.article_id == article.id)
+        .first()
     )
+
+    if (
+        existing is not None
+        and existing.status == "completed"
+        and (existing.comparison_version or 1) == COMPARISON_VERSION
+        and (existing.analysis_version_used or 1) == ANALYSIS_VERSION
+        and not force
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content=_serialize_comparison(existing, cached=True),
+        )
+
+    if _is_comparison_pending_fresh(existing):
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=_serialize_comparison(existing, cached=False),
+        )
+
+    user_api_key = _require_user_api_key(current_user)
+    now = datetime.now(timezone.utc)
+    model_name = get_active_gemini_model()
+
+    with _comparison_jobs_lock:
+        if article.id in _active_comparison_jobs and existing is not None:
+            return JSONResponse(
+                status_code=status.HTTP_202_ACCEPTED,
+                content=_serialize_comparison(existing, cached=False),
+            )
+        try:
+            if existing is None:
+                record = ArticleComparison(
+                    article_id=article.id,
+                    status="pending",
+                    comparison_version=COMPARISON_VERSION,
+                    analysis_version_used=ANALYSIS_VERSION,
+                    model_name=model_name,
+                    error_message=None,
+                    source_context_mode="rss_snippet",
+                    compared_articles_json="[]",
+                    comparison_json="{}",
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(record)
+            else:
+                existing.status = "pending"
+                existing.comparison_version = COMPARISON_VERSION
+                existing.analysis_version_used = ANALYSIS_VERSION
+                existing.model_name = model_name
+                existing.error_message = None
+                existing.updated_at = now
+                record = existing
+            db.commit()
+            db.refresh(record)
+        except IntegrityError:
+            db.rollback()
+            concurrent = (
+                db.query(ArticleComparison)
+                .filter(ArticleComparison.article_id == article.id)
+                .first()
+            )
+            if concurrent is not None:
+                code = (
+                    status.HTTP_200_OK
+                    if concurrent.status == "completed"
+                    else status.HTTP_202_ACCEPTED
+                )
+                return JSONResponse(
+                    status_code=code,
+                    content=_serialize_comparison(
+                        concurrent, cached=(concurrent.status == "completed")
+                    ),
+                )
+            raise HTTPException(
+                status_code=500, detail="Database error initiating comparison."
+            )
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.exception("Database error initiating comparison for article id=%s", article.id)
+            raise HTTPException(
+                status_code=500, detail="Database error initiating comparison."
+            ) from exc
+
+        _active_comparison_jobs.add(article.id)
 
     session_factory = sessionmaker(
         bind=db.get_bind(),
@@ -935,21 +1803,486 @@ def analyze_article(
         expire_on_commit=False,
     )
     background_tasks.add_task(
-        _persist_article_analysis,
-        session_factory,
-        article_id,
-        result,
-        analysis_source,
+        _run_article_comparison_job, session_factory, article.id, user_api_key
+    )
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content=_serialize_comparison(record, cached=False),
     )
 
+
+@app.post("/articles/compare", response_model=ArticleComparisonResponse)
+def compare_article_on_demand(
+    payload: ArticleAnalyzeRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    check_rate_limit("compare", str(current_user.id), limit=20, window_seconds=60.0)
+
+    try:
+        _ensure_comparison_table_once(db)
+        article = _get_or_create_article_on_demand(db, payload)
+    except HTTPException:
+        raise
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error preparing article for comparison")
+        raise HTTPException(
+            status_code=500, detail="Database error while preparing comparison."
+        ) from exc
+
+    return _start_or_reuse_comparison(
+        db=db,
+        background_tasks=background_tasks,
+        article=article,
+        current_user=current_user,
+        force=payload.force,
+    )
+
+
+@app.post("/articles/{article_id}/compare", response_model=ArticleComparisonResponse)
+def compare_article(
+    article_id: int,
+    background_tasks: BackgroundTasks,
+    force: bool = Query(False, description="Bypass cached comparison and regenerate"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    check_rate_limit("compare", str(current_user.id), limit=20, window_seconds=60.0)
+
+    try:
+        _ensure_comparison_table_once(db)
+        article = db.query(Articles).filter(Articles.id == article_id).first()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error loading article id=%s for comparison", article_id)
+        raise HTTPException(
+            status_code=500, detail="Database error while loading article."
+        ) from exc
+
+    if article is None:
+        raise HTTPException(status_code=404, detail="Article not found.")
+
+    return _start_or_reuse_comparison(
+        db=db,
+        background_tasks=background_tasks,
+        article=article,
+        current_user=current_user,
+        force=force,
+    )
+
+
+@app.get("/articles/{article_id}/comparison", response_model=ArticleComparisonResponse)
+def get_article_comparison_status(
+    article_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _ = current_user
+    try:
+        _ensure_comparison_table_once(db)
+        record = (
+            db.query(ArticleComparison)
+            .filter(ArticleComparison.article_id == article_id)
+            .first()
+        )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error loading comparison status for id=%s", article_id)
+        raise HTTPException(
+            status_code=500, detail="Database error while loading comparison status."
+        ) from exc
+
+    if record is None:
+        raise HTTPException(status_code=404, detail="Article comparison not found.")
+
+    return _serialize_comparison(record, cached=(record.status == "completed"))
+
+
+_ensured_fact_check_binds: set[int] = set()
+_fact_check_table_lock = threading.Lock()
+_active_fact_check_jobs: set[int] = set()
+_fact_check_jobs_lock = threading.Lock()
+
+
+def _ensure_fact_check_table_once(db: Session) -> None:
+    bind = db.get_bind()
+    bind_id = id(bind)
+    if bind_id in _ensured_fact_check_binds:
+        return
+    with _fact_check_table_lock:
+        if bind_id in _ensured_fact_check_binds:
+            return
+        ArticleFactCheck.__table__.create(bind=bind, checkfirst=True)
+        _ensured_fact_check_binds.add(bind_id)
+
+
+def _serialize_fact_check(record: ArticleFactCheck, cached: bool) -> dict[str, Any]:
+    try:
+        claims = json.loads(record.claims_json or "[]")
+        if not isinstance(claims, list):
+            claims = []
+    except json.JSONDecodeError:
+        claims = []
+
+    try:
+        sources = json.loads(record.sources_json or "[]")
+        if not isinstance(sources, list):
+            sources = []
+    except json.JSONDecodeError:
+        sources = []
+
     return {
-        "article_id": article_id,
-        "summary": result["summary"],
-        "bias_leaning": result["bias_leaning"],
-        "bias_leaning_score": result["bias_leaning_score"],
-        "bias_score": result["bias_score"],
-        "bias_explanation": result["bias_explanation"],
-        "key_indicators": result["key_indicators"],
-        "analysis_source": analysis_source,
-        "cached": False,
+        "article_id": record.article_id,
+        "status": record.status or "pending",
+        "fact_check_version": record.fact_check_version or FACT_CHECK_VERSION,
+        "model_name": record.model_name,
+        "error_message": record.error_message,
+        "claims": claims,
+        "sources": sources,
+        "overall_summary": record.overall_summary or "",
+        "coverage_note": record.coverage_note or "",
+        "source_context_mode": record.source_context_mode or "rss_snippet",
+        "cached": cached,
     }
+
+
+def _is_fact_check_pending_fresh(record: ArticleFactCheck | None) -> bool:
+    if record is None or record.status != "pending":
+        return False
+    if record.article_id in _active_fact_check_jobs:
+        return True
+    updated = record.updated_at
+    if updated is None:
+        return False
+    if updated.tzinfo is None:
+        updated = updated.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - updated).total_seconds() < _PENDING_STALE_SECONDS
+
+
+def _run_article_fact_check_job(
+    session_factory: sessionmaker,
+    article_id: int,
+    user_api_key: str,
+) -> None:
+    """Background worker extracting verifiable claims, discovering RSS evidence, and checking accuracy."""
+    db = session_factory()
+    try:
+        article = db.query(Articles).filter(Articles.id == article_id).first()
+        if article is None:
+            return
+        source_title = article.title
+        source_link = article.link
+        source_published = article.published
+        source_content = article.content
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("Failed loading article id=%s for fact-check", article_id)
+        return
+    finally:
+        db.close()
+
+    try:
+        import fact_check_engine as _fc_eng
+
+        source_text, source_depth = _fc_eng.fetch_article_text_for_analysis(
+            source_link, source_title, source_content
+        )
+
+        claims = extract_verifiable_claims(
+            title=source_title,
+            article_text=source_text,
+            analysis_source=source_depth,
+            api_key=user_api_key,
+        )
+
+        def _lookup_existing_articles(links: list[str]) -> dict[str, dict[str, Any]]:
+            canonicals = list(dict.fromkeys(canonicalize_article_url(l) or l for l in links if l))
+            if not canonicals:
+                return {}
+            lookup_db = session_factory()
+            found: dict[str, dict[str, Any]] = {}
+            try:
+                rows = lookup_db.query(Articles).filter(Articles.link.in_(canonicals)).all()
+                for row in rows:
+                    found[row.link] = {"content": row.content, "img_url": row.img_url}
+            except SQLAlchemyError:
+                lookup_db.rollback()
+            finally:
+                lookup_db.close()
+            return found
+
+        evidence_sources = discover_evidence_for_claims(
+            source_title=source_title,
+            source_link=source_link,
+            source_published=source_published,
+            claims=claims,
+            rss_search_fn=_rss_search_for_comparison,
+            db_lookup_fn=_lookup_existing_articles,
+            raise_on_all_failed=True,
+        )
+
+        fc_result = verify_claims_against_evidence(
+            title=source_title,
+            analysis_source=source_depth,
+            claims=claims,
+            evidence_sources=evidence_sources,
+            api_key=user_api_key,
+        )
+
+        now = datetime.now(timezone.utc)
+        model_name = get_active_gemini_model()
+
+        db = session_factory()
+        try:
+            record = (
+                db.query(ArticleFactCheck)
+                .filter(ArticleFactCheck.article_id == article_id)
+                .first()
+            )
+            if record is None:
+                record = ArticleFactCheck(article_id=article_id)
+                db.add(record)
+
+            record.status = "completed"
+            record.fact_check_version = FACT_CHECK_VERSION
+            record.model_name = model_name
+            record.error_message = None
+            record.claims_json = json.dumps(fc_result["claims"])
+            record.sources_json = json.dumps(fc_result["sources"])
+            record.overall_summary = fc_result["overall_summary"]
+            record.coverage_note = fc_result["coverage_note"]
+            record.source_context_mode = fc_result["source_context_mode"]
+            record.updated_at = now
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+            logger.exception("Database error saving completed fact-check for id=%s", article_id)
+        finally:
+            db.close()
+    except Exception as exc:
+        error_msg = str(exc).strip() or "Failed to generate AI fact-check."
+        logger.warning(
+            "Background fact-check failed for article id=%s: %s", article_id, error_msg
+        )
+        db = session_factory()
+        try:
+            record = (
+                db.query(ArticleFactCheck)
+                .filter(ArticleFactCheck.article_id == article_id)
+                .first()
+            )
+            if record is not None:
+                record.status = "failed"
+                record.error_message = error_msg[:500]
+                record.updated_at = datetime.now(timezone.utc)
+                db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+        finally:
+            db.close()
+    finally:
+        with _fact_check_jobs_lock:
+            _active_fact_check_jobs.discard(article_id)
+
+
+def _start_or_reuse_fact_check(
+    db: Session,
+    background_tasks: BackgroundTasks,
+    article: Articles,
+    current_user: User,
+    force: bool,
+) -> JSONResponse:
+    existing = (
+        db.query(ArticleFactCheck)
+        .filter(ArticleFactCheck.article_id == article.id)
+        .first()
+    )
+
+    if (
+        existing is not None
+        and existing.status == "completed"
+        and (existing.fact_check_version or 1) == FACT_CHECK_VERSION
+        and not force
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content=_serialize_fact_check(existing, cached=True),
+        )
+
+    if _is_fact_check_pending_fresh(existing):
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=_serialize_fact_check(existing, cached=False),
+        )
+
+    user_api_key = _require_user_api_key(current_user)
+    now = datetime.now(timezone.utc)
+    model_name = get_active_gemini_model()
+
+    with _fact_check_jobs_lock:
+        if article.id in _active_fact_check_jobs and existing is not None:
+            return JSONResponse(
+                status_code=status.HTTP_202_ACCEPTED,
+                content=_serialize_fact_check(existing, cached=False),
+            )
+        try:
+            if existing is None:
+                record = ArticleFactCheck(
+                    article_id=article.id,
+                    status="pending",
+                    fact_check_version=FACT_CHECK_VERSION,
+                    model_name=model_name,
+                    error_message=None,
+                    claims_json="[]",
+                    sources_json="[]",
+                    overall_summary="",
+                    coverage_note="",
+                    source_context_mode="rss_snippet",
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(record)
+            else:
+                existing.status = "pending"
+                existing.fact_check_version = FACT_CHECK_VERSION
+                existing.model_name = model_name
+                existing.error_message = None
+                existing.updated_at = now
+                record = existing
+            db.commit()
+            db.refresh(record)
+        except IntegrityError:
+            db.rollback()
+            concurrent = (
+                db.query(ArticleFactCheck)
+                .filter(ArticleFactCheck.article_id == article.id)
+                .first()
+            )
+            if concurrent is not None:
+                code = (
+                    status.HTTP_200_OK
+                    if concurrent.status == "completed"
+                    else status.HTTP_202_ACCEPTED
+                )
+                return JSONResponse(
+                    status_code=code,
+                    content=_serialize_fact_check(
+                        concurrent, cached=(concurrent.status == "completed")
+                    ),
+                )
+            raise HTTPException(
+                status_code=500, detail="Database error initiating fact-check."
+            )
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.exception("Database error initiating fact-check for article id=%s", article.id)
+            raise HTTPException(
+                status_code=500, detail="Database error initiating fact-check."
+            ) from exc
+
+        _active_fact_check_jobs.add(article.id)
+
+    session_factory = sessionmaker(
+        bind=db.get_bind(),
+        autoflush=False,
+        autocommit=False,
+        expire_on_commit=False,
+    )
+    background_tasks.add_task(
+        _run_article_fact_check_job, session_factory, article.id, user_api_key
+    )
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content=_serialize_fact_check(record, cached=False),
+    )
+
+
+@app.post("/articles/fact-check", response_model=ArticleFactCheckResponse)
+def fact_check_article_on_demand(
+    payload: ArticleAnalyzeRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    check_rate_limit("fact_check", str(current_user.id), limit=20, window_seconds=60.0)
+
+    try:
+        _ensure_fact_check_table_once(db)
+        article = _get_or_create_article_on_demand(db, payload)
+    except HTTPException:
+        raise
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error preparing article for fact-check")
+        raise HTTPException(
+            status_code=500, detail="Database error while preparing fact-check."
+        ) from exc
+
+    return _start_or_reuse_fact_check(
+        db=db,
+        background_tasks=background_tasks,
+        article=article,
+        current_user=current_user,
+        force=payload.force,
+    )
+
+
+@app.post("/articles/{article_id}/fact-check", response_model=ArticleFactCheckResponse)
+def fact_check_article(
+    article_id: int,
+    background_tasks: BackgroundTasks,
+    force: bool = Query(False, description="Bypass cached fact-check and regenerate"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    check_rate_limit("fact_check", str(current_user.id), limit=20, window_seconds=60.0)
+
+    try:
+        _ensure_fact_check_table_once(db)
+        article = db.query(Articles).filter(Articles.id == article_id).first()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error loading article id=%s for fact-check", article_id)
+        raise HTTPException(
+            status_code=500, detail="Database error while loading article."
+        ) from exc
+
+    if article is None:
+        raise HTTPException(status_code=404, detail="Article not found.")
+
+    return _start_or_reuse_fact_check(
+        db=db,
+        background_tasks=background_tasks,
+        article=article,
+        current_user=current_user,
+        force=force,
+    )
+
+
+@app.get("/articles/{article_id}/fact-check", response_model=ArticleFactCheckResponse)
+def get_article_fact_check_status(
+    article_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _ = current_user
+    try:
+        _ensure_fact_check_table_once(db)
+        record = (
+            db.query(ArticleFactCheck)
+            .filter(ArticleFactCheck.article_id == article_id)
+            .first()
+        )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error loading fact-check status for id=%s", article_id)
+        raise HTTPException(
+            status_code=500, detail="Database error while loading fact-check status."
+        ) from exc
+
+    if record is None:
+        raise HTTPException(status_code=404, detail="Article fact-check not found.")
+
+    return _serialize_fact_check(record, cached=(record.status == "completed"))

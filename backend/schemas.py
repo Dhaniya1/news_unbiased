@@ -14,37 +14,173 @@ class Article_info(BaseModel):
 class ArticleResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
+    id: Optional[int] = None
     title: Optional[str] = None
     link: str
     published: Optional[str] = None
     content: Optional[str] = None
     img_url: Optional[str] = None
+    source: Optional[str] = None
 
 
 class SearchResponse(BaseModel):
     query: str
-    new_articles_saved: int
+    new_articles_saved: int = 0
     total_articles: int
     skip: int
     limit: int
     articles: list[ArticleResponse]
+    stale: bool = False
+    cached: bool = False
+
+
+class ArticleAnalyzeRequest(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=1000)
+    link: str = Field(..., min_length=1, max_length=2048)
+    published: Optional[str] = Field(default=None, max_length=128)
+    content: Optional[str] = None
+    img_url: Optional[str] = Field(default=None, max_length=2048)
+    force: bool = False
 
 
 class ArticleAnalysisResponse(BaseModel):
     article_id: int
-    summary: str
-    bias_leaning: str
-    bias_leaning_score: int
-    bias_score: int
-    bias_explanation: str
-    key_indicators: list[str]
-    analysis_source: str
+    status: str = "completed"
+    summary: Optional[str] = None
+    is_political: Optional[bool] = None
+    bias_leaning: Optional[str] = None
+    bias_leaning_score: Optional[int] = None
+    bias_score: Optional[int] = None
+    bias_explanation: Optional[str] = None
+    key_indicators: list[str] = Field(default_factory=list)
+    analysis_source: Optional[str] = None
+    analysis_version: int = 3
+    model_name: Optional[str] = None
+    error_message: Optional[str] = None
     cached: bool = False
 
 
 class ArticleImagesResponse(BaseModel):
-    images: dict[int, str]
+    images: dict[str, str] = Field(default_factory=dict)
+    images_by_link: dict[str, str] = Field(default_factory=dict)
+    pending_links: list[str] = Field(default_factory=list)
+    failed_links: list[str] = Field(default_factory=list)
+
+
+class ComparedArticleItem(BaseModel):
+    title: str
+    link: str
+    source: Optional[str] = None
+    published: Optional[str] = None
+    img_url: Optional[str] = None
+    content_source: str = "rss_snippet"
+    summary: str = ""
+    observations: str = ""
+
+
+class ComparisonCommonFact(BaseModel):
+    fact: str
+    cited_publishers: list[str] = Field(default_factory=list)
+
+
+class ComparisonCoverageDifference(BaseModel):
+    publisher: str
+    emphasis: str
+    detail: str
+
+
+class ComparisonClaimPosition(BaseModel):
+    publisher: str
+    claim: str
+
+
+class ComparisonConflictingClaim(BaseModel):
+    topic: str
+    claims: list[ComparisonClaimPosition] = Field(default_factory=list)
+    resolution_note: str = ""
+
+
+class ComparisonHeadlineNote(BaseModel):
+    publisher: str
+    headline: str
+    wording_and_tone: str
+
+
+class ComparisonHeadlineFraming(BaseModel):
+    summary: str = ""
+    comparisons: list[ComparisonHeadlineNote] = Field(default_factory=list)
+
+
+class ComparisonMissingContextItem(BaseModel):
+    detail: str
+    reported_by: list[str] = Field(default_factory=list)
+    context_note: str = ""
+
+
+class ArticleComparisonResponse(BaseModel):
+    article_id: int
+    status: str = "pending"
+    comparison_version: int = 1
+    analysis_version_used: int = 3
+    model_name: Optional[str] = None
+    error_message: Optional[str] = None
+    source_context_mode: str = "rss_snippet"
+    compared_urls_hash: Optional[str] = None
+    compared_articles: list[ComparedArticleItem] = Field(default_factory=list)
+    common_facts: list[ComparisonCommonFact] = Field(default_factory=list)
+    coverage_differences: list[ComparisonCoverageDifference] = Field(default_factory=list)
+    conflicting_claims: list[ComparisonConflictingClaim] = Field(default_factory=list)
+    headline_framing: ComparisonHeadlineFraming = Field(default_factory=ComparisonHeadlineFraming)
+    missing_context: list[ComparisonMissingContextItem] = Field(default_factory=list)
+    overall_comparison: str = ""
+    cached: bool = False
+
+
+class EvidenceSourceItem(BaseModel):
+    source_id: str
+    publisher: str
+    title: str
+    url: str
+    published: Optional[str] = None
+    content_source: str = "rss_snippet"
+
+
+class EvidencePassage(BaseModel):
+    source_id: str
+    publisher: str
+    title: str
+    url: str
+    published: Optional[str] = None
+    passage: str
+    content_source: str = "rss_snippet"
+
+
+class FactCheckedClaimResult(BaseModel):
+    claim_id: str
+    claim_text: str
+    claim_type: str = "event_fact"
+    importance: str = "medium"
+    status: str = "insufficient_evidence"
+    explanation: str = ""
+    supporting_evidence: list[EvidencePassage] = Field(default_factory=list)
+    contradicting_evidence: list[EvidencePassage] = Field(default_factory=list)
+    source_links: list[str] = Field(default_factory=list)
+    confidence: str = "low"
+    limitations: str = ""
+
+
+class ArticleFactCheckResponse(BaseModel):
+    article_id: int
+    status: str = "pending"
+    fact_check_version: int = 1
+    model_name: Optional[str] = None
+    error_message: Optional[str] = None
+    claims: list[FactCheckedClaimResult] = Field(default_factory=list)
+    sources: list[EvidenceSourceItem] = Field(default_factory=list)
+    overall_summary: str = ""
+    coverage_note: str = ""
+    source_context_mode: str = "rss_snippet"
+    cached: bool = False
 
 
 class SignupRequest(BaseModel):

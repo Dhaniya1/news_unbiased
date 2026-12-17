@@ -1,13 +1,38 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import App from './App';
 
-describe('News Unbiased search integration', () => {
+function jsonResponse(payload, { ok = true, status = 200 } = {}) {
+  return {
+    ok,
+    status,
+    json: async () => payload,
+  };
+}
+
+function emptyHomepagePayload() {
+  return {
+    query: 'Top Stories',
+    new_articles_saved: 0,
+    total_articles: 0,
+    skip: 0,
+    limit: 15,
+    articles: [],
+    stale: false,
+    cached: false,
+  };
+}
+
+describe('News Unbiased RSS-first frontend integration', () => {
   beforeEach(() => {
     jest.restoreAllMocks();
     window.localStorage.clear();
   });
 
-  test('switches between light and dark mode and persists preference', () => {
+  test('switches between light and dark mode and persists preference', async () => {
+    jest
+      .spyOn(global, 'fetch')
+      .mockResolvedValue(jsonResponse(emptyHomepagePayload()));
+
     render(<App />);
 
     const appRoot = document.querySelector('.App');
@@ -25,57 +50,120 @@ describe('News Unbiased search integration', () => {
     expect(window.localStorage.getItem('news_unbiased_theme')).toBe('light');
   });
 
-  test('validates blank query without calling fetch and hides per-page selector', () => {
-    const fetchSpy = jest.spyOn(global, 'fetch');
-    render(<App />);
-
-    expect(
-      screen.getByText(/read every headline with context/i)
-    ).toBeInTheDocument();
-    expect(screen.getByAltText('News Unbiased logo')).toBeInTheDocument();
-    expect(screen.queryByLabelText(/per page/i)).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: /^search$/i }));
-
-    expect(screen.getByRole('alert')).toHaveTextContent(/please enter a search query/i);
-    expect(fetchSpy).not.toHaveBeenCalled();
-  });
-
-  test('searches backend with limit=15, renders clickable grid cards, and opens AI summary & bias popup', async () => {
-    window.localStorage.setItem('news_unbiased_token', 'jwt-user-token');
-
-    let resolveFetch;
-    const fetchPromise = new Promise((resolve) => {
-      resolveFetch = resolve;
+  test('loads RSS-first homepage automatically, paginates homepage, and validates blank query', async () => {
+    const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+      if (url === '/homepage?skip=0&limit=15') {
+        return jsonResponse({
+          query: 'Top Stories',
+          new_articles_saved: 0,
+          total_articles: 20,
+          skip: 0,
+          limit: 15,
+          articles: [
+            {
+              id: null,
+              title: 'Homepage Top Story - Reuters',
+              link: 'https://news.google.com/rss/articles/top1',
+              published: '2026-12-17T08:00:00Z',
+              content: 'Top headline summary.',
+              img_url: 'https://cdn.example.com/top1.jpg',
+              source: 'Reuters',
+            },
+          ],
+          stale: false,
+          cached: true,
+        });
+      }
+      if (url === '/homepage?skip=15&limit=15') {
+        return jsonResponse({
+          query: 'Top Stories',
+          new_articles_saved: 0,
+          total_articles: 20,
+          skip: 15,
+          limit: 15,
+          articles: [
+            {
+              id: null,
+              title: 'Homepage Page 2 Story - AP',
+              link: 'https://news.google.com/rss/articles/top2',
+              published: '2026-12-16T18:00:00Z',
+              content: 'Page 2 headline.',
+              img_url: null,
+              source: 'AP',
+            },
+          ],
+          stale: false,
+          cached: true,
+        });
+      }
+      return jsonResponse({ images: {}, images_by_link: {} });
     });
 
-    const fetchSpy = jest
-      .spyOn(global, 'fetch')
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          id: 1,
-          name: 'Meera',
-          email: 'meera@example.com',
-          has_google_api_key: true,
-          google_api_key_hint: '••••1234',
-        }),
-      })
-      .mockReturnValueOnce(fetchPromise)
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          article_id: 10,
-          summary: 'India posted stronger quarterly manufacturing growth.',
-          bias_leaning: 'Center-Left',
-          bias_leaning_score: -25,
-          bias_score: 28,
-          bias_explanation: 'Mostly factual reporting with mild policy framing.',
-          key_indicators: ['Official statistics', 'Analyst quotes'],
-          analysis_source: 'full_article',
-          cached: false,
-        }),
-      });
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Homepage Top Story - Reuters')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Cached RSS feed')).toBeInTheDocument();
+    expect(screen.queryByLabelText(/per page/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /next/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Homepage Page 2 Story - AP')).toBeInTheDocument();
+    });
+
+    // Blank search validation does not invoke /search
+    const callsBeforeBlankSearch = fetchSpy.mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: /^search$/i }));
+    expect(screen.getByRole('alert')).toHaveTextContent(/please enter a search query/i);
+    expect(fetchSpy).toHaveBeenCalledTimes(callsBeforeBlankSearch);
+  });
+
+  test('searches backend with limit=15, posts article to /articles/analyze, and shows AI panel', async () => {
+    window.localStorage.setItem('news_unbiased_token', 'jwt-user-token');
+
+    let resolveSearch;
+    const searchPromise = new Promise((resolve) => {
+      resolveSearch = resolve;
+    });
+
+    const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation((url, options) => {
+      if (url === '/auth/me') {
+        return Promise.resolve(
+          jsonResponse({
+            id: 1,
+            name: 'Meera',
+            email: 'meera@example.com',
+            has_google_api_key: true,
+            google_api_key_hint: '••••1234',
+          })
+        );
+      }
+      if (url === '/homepage?skip=0&limit=15') {
+        return Promise.resolve(jsonResponse(emptyHomepagePayload()));
+      }
+      if (url === '/search?query=India&skip=0&limit=15') {
+        return searchPromise;
+      }
+      if (url === '/articles/analyze' && options.method === 'POST') {
+        return Promise.resolve(
+          jsonResponse({
+            article_id: 10,
+            status: 'completed',
+            summary: 'India posted stronger quarterly manufacturing growth.',
+            bias_leaning: 'Center-Left',
+            bias_leaning_score: -25,
+            bias_score: 28,
+            bias_explanation: 'Mostly factual reporting with mild policy framing.',
+            key_indicators: ['Official statistics', 'Analyst quotes'],
+            analysis_source: 'full_article',
+            cached: true,
+          })
+        );
+      }
+      return Promise.resolve(jsonResponse({ images: {}, images_by_link: {} }));
+    });
 
     render(<App />);
 
@@ -92,23 +180,17 @@ describe('News Unbiased search integration', () => {
     fireEvent.click(screen.getByRole('button', { name: /^search$/i }));
 
     expect(screen.getByRole('status')).toHaveTextContent(/fetching articles/i);
-    expect(fetchSpy).toHaveBeenNthCalledWith(
-      2,
-      '/search?query=India&skip=0&limit=15',
-      expect.objectContaining({ method: 'GET' })
-    );
 
-    resolveFetch({
-      ok: true,
-      json: async () => ({
+    resolveSearch(
+      jsonResponse({
         query: 'India',
-        new_articles_saved: 2,
+        new_articles_saved: 0,
         total_articles: 2,
         skip: 0,
         limit: 15,
         articles: [
           {
-            id: 10,
+            id: null,
             title: 'India economy expands - Reuters',
             link: 'https://news.google.com/rss/articles/10',
             published: '2026-12-16T08:30:00Z',
@@ -116,15 +198,15 @@ describe('News Unbiased search integration', () => {
             img_url: 'https://cdn.example.com/india.jpg',
           },
           {
-            id: 9,
+            id: null,
             title: 'Clean energy investments rise',
             link: 'https://www.bbc.com/news/energy',
             published: '2026-12-15T10:00:00Z',
             content: 'Energy report without embedded image.',
           },
         ],
-      }),
-    });
+      })
+    );
 
     await waitFor(() => {
       expect(screen.getByText('India economy expands - Reuters')).toBeInTheDocument();
@@ -153,9 +235,8 @@ describe('News Unbiased search integration', () => {
       ).toBeInTheDocument();
     });
 
-    expect(fetchSpy).toHaveBeenNthCalledWith(
-      3,
-      '/articles/10/analyze',
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/articles/analyze',
       expect.objectContaining({
         method: 'POST',
         headers: expect.objectContaining({
@@ -179,31 +260,32 @@ describe('News Unbiased search integration', () => {
     ).not.toBeInTheDocument();
   });
 
-  test('paginates with skip and default limit=15', async () => {
-    const fetchSpy = jest
-      .spyOn(global, 'fetch')
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+  test('paginates /search with skip and default limit=15', async () => {
+    const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+      if (url === '/homepage?skip=0&limit=15') {
+        return jsonResponse(emptyHomepagePayload());
+      }
+      if (url === '/search?query=India&skip=0&limit=15') {
+        return jsonResponse({
           query: 'India',
-          new_articles_saved: 1,
+          new_articles_saved: 0,
           total_articles: 25,
           skip: 0,
           limit: 15,
           articles: [
             {
-              id: 25,
+              id: null,
               title: 'Page 1 article - Example',
               link: 'https://example.com/25',
               published: '2026-12-16T08:00:00Z',
               content: 'Page 1.',
+              img_url: 'https://cdn.example.com/p1.jpg',
             },
           ],
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+        });
+      }
+      if (url === '/search?query=India&skip=15&limit=15') {
+        return jsonResponse({
           query: 'India',
           new_articles_saved: 0,
           total_articles: 25,
@@ -211,15 +293,18 @@ describe('News Unbiased search integration', () => {
           limit: 15,
           articles: [
             {
-              id: 5,
+              id: null,
               title: 'Page 2 article - Example',
               link: 'https://example.com/5',
               published: '2026-12-14T08:00:00Z',
               content: 'Page 2.',
+              img_url: 'https://cdn.example.com/p2.jpg',
             },
           ],
-        }),
-      });
+        });
+      }
+      return jsonResponse({ images: {}, images_by_link: {} });
+    });
 
     render(<App />);
 
@@ -244,8 +329,7 @@ describe('News Unbiased search integration', () => {
       expect(screen.getByText('Page 2 article - Example')).toBeInTheDocument();
     });
 
-    expect(fetchSpy).toHaveBeenNthCalledWith(
-      2,
+    expect(fetchSpy).toHaveBeenCalledWith(
       '/search?query=India&skip=15&limit=15',
       expect.objectContaining({ method: 'GET' })
     );
@@ -255,24 +339,30 @@ describe('News Unbiased search integration', () => {
   });
 
   test('renders empty-result and error states with retry', async () => {
-    const fetchSpy = jest
-      .spyOn(global, 'fetch')
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 500,
-        json: async () => ({ detail: 'Database error while retrieving articles.' }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+    let searchAttempt = 0;
+    jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+      if (url === '/homepage?skip=0&limit=15') {
+        return jsonResponse(emptyHomepagePayload());
+      }
+      if (url === '/search?query=obscure&skip=0&limit=15') {
+        searchAttempt += 1;
+        if (searchAttempt === 1) {
+          return jsonResponse(
+            { detail: 'Database error while retrieving articles.' },
+            { ok: false, status: 500 }
+          );
+        }
+        return jsonResponse({
           query: 'obscure',
           new_articles_saved: 0,
           total_articles: 0,
           skip: 0,
           limit: 15,
           articles: [],
-        }),
-      });
+        });
+      }
+      return jsonResponse({ images: {}, images_by_link: {} });
+    });
 
     render(<App />);
 
@@ -292,75 +382,298 @@ describe('News Unbiased search integration', () => {
     await waitFor(() => {
       expect(screen.getByText(/no articles found for/i)).toBeInTheDocument();
     });
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(searchAttempt).toBe(2);
   });
 
-  test('polls background images for articles initially missing img_url', async () => {
+  test('polls background images by article links when database id is null', async () => {
     jest.useFakeTimers();
 
-    const fetchSpy = jest
-      .spyOn(global, 'fetch')
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          query: 'India',
-          new_articles_saved: 1,
+    const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+      if (url === '/homepage?skip=0&limit=15') {
+        return jsonResponse({
+          query: 'Top Stories',
+          new_articles_saved: 0,
           total_articles: 1,
           skip: 0,
           limit: 15,
           articles: [
             {
-              id: 77,
-              title: 'Delayed image article',
-              link: 'https://example.com/77',
+              id: null,
+              title: 'Delayed RSS image article',
+              link: 'https://example.com/rss-77',
               published: '2026-12-16T08:00:00Z',
               content: 'Summary',
               img_url: null,
             },
           ],
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          images: { 77: 'https://cdn.example.com/77.jpg' },
-        }),
-      });
+          stale: false,
+          cached: false,
+        });
+      }
+      if (url.startsWith('/articles/images?')) {
+        return jsonResponse({
+          images: {},
+          images_by_link: {
+            'https://example.com/rss-77': 'https://cdn.example.com/77.jpg',
+          },
+        });
+      }
+      return jsonResponse({});
+    });
 
     render(<App />);
 
-    fireEvent.click(screen.getByRole('button', { name: 'India' }));
-
     await waitFor(() => {
-      expect(screen.getByText('Delayed image article')).toBeInTheDocument();
+      expect(screen.getByText('Delayed RSS image article')).toBeInTheDocument();
     });
     expect(
-      screen.queryByRole('img', { name: 'Delayed image article' })
+      screen.queryByRole('img', { name: 'Delayed RSS image article' })
     ).not.toBeInTheDocument();
 
-    jest.advanceTimersByTime(2300);
+    jest.advanceTimersByTime(2100);
 
     await waitFor(() => {
       expect(
-        screen.getByRole('img', { name: 'Delayed image article' })
+        screen.getByRole('img', { name: 'Delayed RSS image article' })
       ).toHaveAttribute('src', 'https://cdn.example.com/77.jpg');
     });
 
-    expect(fetchSpy).toHaveBeenNthCalledWith(
-      2,
-      '/articles/images?ids=77',
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/articles/images?links=https%3A%2F%2Fexample.com%2Frss-77',
       expect.objectContaining({ method: 'GET' })
     );
 
     jest.useRealTimers();
   });
 
+  test('handles async pending -> polling -> completed flow, prevents duplicate clicks, and shows limited-source notice', async () => {
+    jest.useFakeTimers();
+    window.localStorage.setItem('news_unbiased_token', 'jwt-async-token');
+
+    let analyzePostCount = 0;
+    let pollCount = 0;
+
+    jest.spyOn(global, 'fetch').mockImplementation(async (url, options) => {
+      if (url === '/auth/me') {
+        return jsonResponse({
+          id: 5,
+          name: 'Aria',
+          email: 'aria@example.com',
+          has_google_api_key: true,
+          google_api_key_hint: '••••1234',
+        });
+      }
+      if (url === '/homepage?skip=0&limit=15') {
+        return jsonResponse({
+          query: 'Top Stories',
+          new_articles_saved: 0,
+          total_articles: 1,
+          skip: 0,
+          limit: 15,
+          articles: [
+            {
+              id: null,
+              title: 'Central Bank Holds Rates - Bloomberg',
+              link: 'https://bloomberg.example.com/rates',
+              published: '2026-12-17T08:00:00Z',
+              content: 'Rates stayed unchanged.',
+              img_url: 'https://cdn.example.com/rates.jpg',
+            },
+          ],
+        });
+      }
+      if (url === '/articles/analyze' && options.method === 'POST') {
+        analyzePostCount += 1;
+        return jsonResponse(
+          {
+            article_id: 42,
+            status: 'pending',
+            analysis_version: 1,
+            cached: false,
+          },
+          { status: 202 }
+        );
+      }
+      if (url === '/articles/42/analysis') {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return jsonResponse({ article_id: 42, status: 'pending' });
+        }
+        return jsonResponse({
+          article_id: 42,
+          status: 'completed',
+          summary: 'The central bank left policy rates unchanged.',
+          bias_leaning: 'Center',
+          bias_leaning_score: 0,
+          bias_score: 14,
+          bias_explanation: 'Neutral economic reporting.',
+          key_indicators: ['Official release'],
+          analysis_source: 'rss_snippet',
+          cached: false,
+        });
+      }
+      return jsonResponse({ images: {}, images_by_link: {} });
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Central Bank Holds Rates - Bloomberg')).toBeInTheDocument();
+    });
+
+    const cardButton = screen.getByRole('button', {
+      name: /Central Bank Holds Rates - Bloomberg/i,
+    });
+
+    // Clicking twice rapidly while pending must not send duplicate POST requests
+    fireEvent.click(cardButton);
+    fireEvent.click(cardButton);
+
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent(
+        /extracting article & generating ai analysis/i
+      );
+    });
+    expect(analyzePostCount).toBe(1);
+
+    await act(async () => {
+      jest.advanceTimersByTime(1100);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      jest.advanceTimersByTime(1100);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('The central bank left policy rates unchanged.')
+      ).toBeInTheDocument();
+    });
+
+    expect(
+      screen.getByText(/limited source material: full article extraction was unavailable/i)
+    ).toBeInTheDocument();
+
+    jest.useRealTimers();
+  });
+
+  test('allows signed-in user without API key to read cached analysis and surfaces failed retry', async () => {
+    window.localStorage.setItem('news_unbiased_token', 'jwt-no-key');
+
+    let attempt = 0;
+    jest.spyOn(global, 'fetch').mockImplementation(async (url, options) => {
+      if (url === '/auth/me') {
+        return jsonResponse({
+          id: 7,
+          name: 'Dev',
+          email: 'dev@example.com',
+          has_google_api_key: false,
+          google_api_key_hint: null,
+        });
+      }
+      if (url === '/homepage?skip=0&limit=15') {
+        return jsonResponse({
+          query: 'Top Stories',
+          new_articles_saved: 0,
+          total_articles: 2,
+          skip: 0,
+          limit: 15,
+          articles: [
+            {
+              id: null,
+              title: 'Cached Policy Story - Reuters',
+              link: 'https://example.com/cached-story',
+              published: '2026-12-17T08:00:00Z',
+              content: 'Snippet.',
+              img_url: 'https://cdn.example.com/c.jpg',
+            },
+            {
+              id: null,
+              title: 'Uncached Story - BBC',
+              link: 'https://example.com/uncached-story',
+              published: '2026-12-17T07:00:00Z',
+              content: 'Snippet 2.',
+              img_url: 'https://cdn.example.com/u.jpg',
+            },
+          ],
+        });
+      }
+      if (url === '/articles/analyze' && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        if (body.link === 'https://example.com/cached-story') {
+          return jsonResponse({
+            article_id: 50,
+            status: 'completed',
+            summary: 'Previously analyzed policy summary.',
+            bias_leaning: 'Center',
+            bias_leaning_score: 0,
+            bias_score: 12,
+            bias_explanation: 'Balanced.',
+            key_indicators: ['Balanced sources'],
+            analysis_source: 'full_article',
+            cached: true,
+          });
+        }
+        attempt += 1;
+        if (attempt === 1) {
+          return jsonResponse(
+            {
+              detail:
+                'No Google API key configured for your account. Add your Google API key in your profile menu to analyze articles.',
+            },
+            { ok: false, status: 403 }
+          );
+        }
+        return jsonResponse({
+          article_id: 51,
+          status: 'failed',
+          error_message: 'Gemini quota exceeded.',
+        });
+      }
+      return jsonResponse({ images: {}, images_by_link: {} });
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Cached Policy Story - Reuters')).toBeInTheDocument();
+    });
+
+    // Cached analysis opens cleanly even without a user API key
+    fireEvent.click(
+      screen.getByRole('button', { name: /Cached Policy Story - Reuters/i })
+    );
+    await waitFor(() => {
+      expect(screen.getByText('Previously analyzed policy summary.')).toBeInTheDocument();
+    });
+
+    // Uncached article without key prompts with Add Google API Key + Retry
+    fireEvent.click(screen.getByRole('button', { name: /Uncached Story - BBC/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        /no google api key configured/i
+      );
+    });
+    expect(
+      screen.getByRole('button', { name: 'Add Google API Key' })
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Gemini quota exceeded.');
+    });
+  });
+
   test('account icon lets user create account, save Google API key, and analyze with JWT', async () => {
-    const fetchSpy = jest
-      .spyOn(global, 'fetch')
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+    const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(async (url, options) => {
+      if (url === '/homepage?skip=0&limit=15') {
+        return jsonResponse(emptyHomepagePayload());
+      }
+      if (url === '/auth/signup') {
+        return jsonResponse({
           access_token: 'jwt-token-123',
           token_type: 'bearer',
           user: {
@@ -370,51 +683,51 @@ describe('News Unbiased search integration', () => {
             has_google_api_key: false,
             google_api_key_hint: null,
           },
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+        });
+      }
+      if (url === '/auth/api-key' && options.method === 'PUT') {
+        return jsonResponse({
           id: 5,
           name: 'Priya Nair',
           email: 'priya@example.com',
           has_google_api_key: true,
           google_api_key_hint: '••••9876',
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+        });
+      }
+      if (url === '/search?query=India&skip=0&limit=15') {
+        return jsonResponse({
           query: 'India',
-          new_articles_saved: 1,
+          new_articles_saved: 0,
           total_articles: 1,
           skip: 0,
           limit: 15,
           articles: [
             {
-              id: 88,
+              id: null,
               title: 'Clean Energy Milestone',
               link: 'https://example.com/88',
               published: '2026-12-16T08:00:00Z',
               content: 'Solar capacity reached a new milestone.',
-              img_url: null,
+              img_url: 'https://cdn.example.com/88.jpg',
             },
           ],
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+        });
+      }
+      if (url === '/articles/analyze' && options.method === 'POST') {
+        return jsonResponse({
           article_id: 88,
+          status: 'completed',
           summary: 'Solar generation grew significantly this quarter.',
           bias_score: 18,
           bias_leaning: 'Center',
-          leaning_score: 0,
+          bias_leaning_score: 0,
           bias_explanation: 'Neutral statistical coverage.',
           analysis_source: 'full_article',
           cached: false,
-        }),
-      });
+        });
+      }
+      return jsonResponse({ images: {}, images_by_link: {} });
+    });
 
     render(<App />);
 
@@ -454,8 +767,7 @@ describe('News Unbiased search integration', () => {
       expect(screen.getByText('Google API Key (••••9876)')).toBeInTheDocument();
     });
 
-    expect(fetchSpy).toHaveBeenNthCalledWith(
-      2,
+    expect(fetchSpy).toHaveBeenCalledWith(
       '/auth/api-key',
       expect.objectContaining({
         method: 'PUT',
@@ -481,9 +793,8 @@ describe('News Unbiased search integration', () => {
       ).toBeInTheDocument();
     });
 
-    expect(fetchSpy).toHaveBeenNthCalledWith(
-      4,
-      '/articles/88/analyze',
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/articles/analyze',
       expect.objectContaining({
         method: 'POST',
         headers: expect.objectContaining({
@@ -501,28 +812,24 @@ describe('News Unbiased search integration', () => {
   test('restores authenticated user from stored JWT token on mount', async () => {
     window.localStorage.setItem('news_unbiased_token', 'stored-jwt-456');
 
-    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
-        id: 9,
-        name: 'Kabir',
-        email: 'kabir@example.com',
-        has_google_api_key: true,
-        google_api_key_hint: '••••4321',
-      }),
+    const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+      if (url === '/auth/me') {
+        return jsonResponse({
+          id: 9,
+          name: 'Kabir',
+          email: 'kabir@example.com',
+          has_google_api_key: true,
+          google_api_key_hint: '••••4321',
+        });
+      }
+      return jsonResponse(emptyHomepagePayload());
     });
 
     render(<App />);
 
     await waitFor(() => {
-      expect(fetchSpy).toHaveBeenCalledWith(
-        '/auth/me',
-        expect.objectContaining({
-          method: 'GET',
-          headers: expect.objectContaining({
-            Authorization: 'Bearer stored-jwt-456',
-          }),
-        })
+      expect(screen.getByRole('button', { name: 'Account menu' })).toHaveClass(
+        'is-signed-in'
       );
     });
 
@@ -531,74 +838,32 @@ describe('News Unbiased search integration', () => {
     expect(screen.getByText('Google API Key (••••4321)')).toBeInTheDocument();
   });
 
-  test('blocks AI analysis generation when logged out or missing account Google API key', async () => {
-    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
-        query: 'India',
-        new_articles_saved: 1,
-        total_articles: 1,
-        skip: 0,
-        limit: 15,
-        articles: [
-          {
-            id: 91,
-            title: 'Energy Summit Begins',
-            link: 'https://example.com/91',
-            published: '2026-12-16T08:00:00Z',
-            content: 'Delegates gathered today.',
-            img_url: null,
-          },
-        ],
-      }),
-    });
-
-    render(<App />);
-
-    fireEvent.click(screen.getByRole('button', { name: 'India' }));
-    await waitFor(() => {
-      expect(screen.getByText('Energy Summit Begins')).toBeInTheDocument();
-    });
-
-    fireEvent.click(
-      screen.getByRole('button', { name: /Energy Summit Begins/i })
-    );
-
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      /add your google api key/i
-    );
-    expect(
-      screen.getByRole('button', { name: 'Add Google API Key' })
-    ).toBeInTheDocument();
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-  });
-
   test('blocks unsafe credential URLs and clears session on 401 expiration', async () => {
     window.localStorage.setItem('news_unbiased_token', 'expiring-jwt');
 
-    jest
-      .spyOn(global, 'fetch')
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+    jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+      if (url === '/auth/me') {
+        return jsonResponse({
           id: 12,
           name: 'Sam',
           email: 'sam@example.com',
           has_google_api_key: true,
           google_api_key_hint: '••••0000',
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+        });
+      }
+      if (url === '/homepage?skip=0&limit=15') {
+        return jsonResponse(emptyHomepagePayload());
+      }
+      if (url === '/search?query=India&skip=0&limit=15') {
+        return jsonResponse({
           query: 'India',
-          new_articles_saved: 1,
+          new_articles_saved: 0,
           total_articles: 1,
           skip: 0,
           limit: 15,
           articles: [
             {
-              id: 95,
+              id: null,
               title: 'Suspicious Link Story',
               link: 'https://user:pass@evil.example.com/phish',
               published: '2026-12-16T08:00:00Z',
@@ -606,13 +871,13 @@ describe('News Unbiased search integration', () => {
               img_url: 'https://user:pass@evil.example.com/img.png',
             },
           ],
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 401,
-        json: async () => ({ detail: 'Token has expired.' }),
-      });
+        });
+      }
+      if (url === '/articles/analyze') {
+        return jsonResponse({ detail: 'Token has expired.' }, { ok: false, status: 401 });
+      }
+      return jsonResponse({ images: {}, images_by_link: {} });
+    });
 
     render(<App />);
 
@@ -644,45 +909,15 @@ describe('News Unbiased search integration', () => {
   test('polls beyond 5s for slow backfill and resets transient image failure on fresh search', async () => {
     jest.useFakeTimers();
 
-    const fetchSpy = jest
-      .spyOn(global, 'fetch')
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          query: 'Climate',
-          new_articles_saved: 1,
-          total_articles: 1,
-          skip: 0,
-          limit: 15,
-          articles: [
-            {
-              id: 78,
-              title: 'Solar Microgrid Expansion',
-              link: 'https://example.com/78',
-              published: '2026-12-16T08:00:00Z',
-              content: 'Summary',
-              img_url: null,
-            },
-          ],
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ images: {} }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ images: {} }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          images: { 78: 'https://cdn.example.com/78.jpg' },
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
+    let imagePollAttempt = 0;
+    let searchAttempt = 0;
+    jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+      if (url === '/homepage?skip=0&limit=15') {
+        return jsonResponse(emptyHomepagePayload());
+      }
+      if (url === '/search?query=Climate&skip=0&limit=15') {
+        searchAttempt += 1;
+        return jsonResponse({
           query: 'Climate',
           new_articles_saved: 0,
           total_articles: 1,
@@ -690,16 +925,30 @@ describe('News Unbiased search integration', () => {
           limit: 15,
           articles: [
             {
-              id: 78,
+              id: null,
               title: 'Solar Microgrid Expansion',
               link: 'https://example.com/78',
               published: '2026-12-16T08:00:00Z',
               content: 'Summary',
-              img_url: 'https://cdn.example.com/78.jpg',
+              img_url: searchAttempt > 1 ? 'https://cdn.example.com/78.jpg' : null,
             },
           ],
-        }),
-      });
+        });
+      }
+      if (url.startsWith('/articles/images?')) {
+        imagePollAttempt += 1;
+        if (imagePollAttempt < 3) {
+          return jsonResponse({ images: {}, images_by_link: {} });
+        }
+        return jsonResponse({
+          images: {},
+          images_by_link: {
+            'https://example.com/78': 'https://cdn.example.com/78.jpg',
+          },
+        });
+      }
+      return jsonResponse({});
+    });
 
     render(<App />);
 
@@ -708,22 +957,29 @@ describe('News Unbiased search integration', () => {
       expect(screen.getByText('Solar Microgrid Expansion')).toBeInTheDocument();
     });
 
-    jest.advanceTimersByTime(4600);
+    await act(async () => {
+      jest.advanceTimersByTime(4600);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     await waitFor(() => {
-      expect(fetchSpy).toHaveBeenCalledTimes(3);
+      expect(imagePollAttempt).toBe(2);
     });
     expect(
       screen.queryByRole('img', { name: 'Solar Microgrid Expansion' })
     ).not.toBeInTheDocument();
 
-    jest.advanceTimersByTime(3000);
+    await act(async () => {
+      jest.advanceTimersByTime(3000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     await waitFor(() => {
       expect(
         screen.getByRole('img', { name: 'Solar Microgrid Expansion' })
       ).toHaveAttribute('src', 'https://cdn.example.com/78.jpg');
     });
 
-    // Simulate a transient browser image load failure on the card
     fireEvent.error(
       screen.getByRole('img', { name: 'Solar Microgrid Expansion' })
     );
@@ -731,7 +987,6 @@ describe('News Unbiased search integration', () => {
       screen.queryByRole('img', { name: 'Solar Microgrid Expansion' })
     ).not.toBeInTheDocument();
 
-    // Fresh search for the same article should clear imgFailed and retry rendering
     fireEvent.click(screen.getByRole('button', { name: 'Climate' }));
     await waitFor(() => {
       expect(
@@ -762,25 +1017,30 @@ describe('News Unbiased search integration', () => {
     });
 
     try {
-      jest.spyOn(global, 'fetch').mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          query: 'India',
-          new_articles_saved: 0,
-          total_articles: 1,
-          skip: 0,
-          limit: 15,
-          articles: [
-            {
-              id: 81,
-              title: 'Cached Photo Headline',
-              link: 'https://example.com/81',
-              published: '2026-12-16T08:00:00Z',
-              content: 'Summary',
-              img_url: 'https://cdn.example.com/81.jpg',
-            },
-          ],
-        }),
+      jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+        if (url === '/homepage?skip=0&limit=15') {
+          return jsonResponse(emptyHomepagePayload());
+        }
+        if (url === '/search?query=India&skip=0&limit=15') {
+          return jsonResponse({
+            query: 'India',
+            new_articles_saved: 0,
+            total_articles: 1,
+            skip: 0,
+            limit: 15,
+            articles: [
+              {
+                id: null,
+                title: 'Cached Photo Headline',
+                link: 'https://example.com/81',
+                published: '2026-12-16T08:00:00Z',
+                content: 'Summary',
+                img_url: 'https://cdn.example.com/81.jpg',
+              },
+            ],
+          });
+        }
+        return jsonResponse({ images: {}, images_by_link: {} });
       });
 
       render(<App />);
@@ -811,5 +1071,673 @@ describe('News Unbiased search integration', () => {
         delete HTMLImageElement.prototype.naturalWidth;
       }
     }
+  });
+
+  test('hides political leaning meter for general news while keeping bias intensity meter', async () => {
+    window.localStorage.setItem('news_unbiased_token', 'jwt-general');
+
+    jest.spyOn(global, 'fetch').mockImplementation(async (url, options = {}) => {
+      if (url === '/auth/me') {
+        return jsonResponse({
+          id: 9,
+          name: 'Reader',
+          email: 'reader@example.com',
+          has_google_api_key: true,
+          google_api_key_hint: 'AIza...7890',
+        });
+      }
+      if (url === '/homepage?skip=0&limit=15') {
+        return jsonResponse({
+          query: '',
+          new_articles_saved: 0,
+          total_articles: 1,
+          skip: 0,
+          limit: 15,
+          articles: [
+            {
+              id: null,
+              title: 'Mars Rover Drills New Core Sample - NASA',
+              link: 'https://science.example.com/mars',
+              published: '2026-12-17T10:00:00Z',
+              content: 'The rover collected basaltic rock dust.',
+              img_url: null,
+            },
+          ],
+        });
+      }
+      if (url === '/articles/analyze' && options.method === 'POST') {
+        return jsonResponse({
+          article_id: 99,
+          status: 'completed',
+          summary: 'The Mars rover extracted a new core sample for mineral analysis.',
+          is_political: false,
+          bias_leaning: null,
+          bias_leaning_score: null,
+          bias_score: 10,
+          bias_explanation: 'Neutral science reporting based on mission telemetry.',
+          key_indicators: ['Empirical data'],
+          analysis_source: 'full_article',
+          cached: true,
+        });
+      }
+      return jsonResponse({ images: {}, images_by_link: {} });
+    });
+
+    render(<App />);
+
+    const card = await screen.findByRole('button', {
+      name: /Mars Rover Drills New Core Sample/i,
+    });
+    fireEvent.click(card);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/The Mars rover extracted a new core sample/i)
+      ).toBeInTheDocument();
+    });
+
+    expect(screen.getByText('Bias Meter')).toBeInTheDocument();
+    expect(screen.getByText('Bias Intensity')).toBeInTheDocument();
+    expect(screen.getByText(/10% \(Low bias\)/i)).toBeInTheDocument();
+    expect(screen.queryByText('Political Leaning')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Political leaning:/i)).not.toBeInTheDocument();
+  });
+
+  test('loads initial viewport images eagerly and below-the-fold images lazily directly from publisher URLs', async () => {
+    const manyArticles = Array.from({ length: 8 }, (_, idx) => ({
+      id: null,
+      title: `Story ${idx + 1}`,
+      link: `https://publisher.example.com/story-${idx + 1}`,
+      published: '2026-12-17T10:00:00Z',
+      content: 'Summary text',
+      img_url: `https://cdn.example.com/story-${idx + 1}.jpg`,
+    }));
+
+    jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+      if (url === '/homepage?skip=0&limit=15') {
+        return jsonResponse({
+          query: 'Top Stories',
+          new_articles_saved: 0,
+          total_articles: 8,
+          skip: 0,
+          limit: 15,
+          articles: manyArticles,
+        });
+      }
+      return jsonResponse({ images: {}, images_by_link: {} });
+    });
+
+    render(<App />);
+
+    const firstImg = await screen.findByRole('img', { name: 'Story 1' });
+    const eighthImg = await screen.findByRole('img', { name: 'Story 8' });
+
+    expect(firstImg).toHaveAttribute('src', 'https://cdn.example.com/story-1.jpg');
+    expect(firstImg).toHaveAttribute('loading', 'eager');
+    expect(eighthImg).toHaveAttribute('src', 'https://cdn.example.com/story-8.jpg');
+    expect(eighthImg).toHaveAttribute('loading', 'lazy');
+
+    fireEvent.error(eighthImg);
+    expect(screen.queryByRole('img', { name: 'Story 8' })).not.toBeInTheDocument();
+  });
+
+  test('polls incrementally past 11s for slow images, excludes failed_links, and aborts on navigation', async () => {
+    jest.useFakeTimers();
+
+    const pollUrls = [];
+    jest.spyOn(global, 'fetch').mockImplementation(async (url, options = {}) => {
+      if (url === '/homepage?skip=0&limit=15') {
+        return jsonResponse({
+          query: 'Top Stories',
+          new_articles_saved: 0,
+          total_articles: 20,
+          skip: 0,
+          limit: 15,
+          articles: [
+            {
+              id: null,
+              title: 'Slow Publisher Story',
+              link: 'https://example.com/slow-16s',
+              published: '2026-12-17T10:00:00Z',
+              content: 'Summary',
+              img_url: null,
+            },
+            {
+              id: null,
+              title: 'No Image Story',
+              link: 'https://example.com/no-image',
+              published: '2026-12-17T09:00:00Z',
+              content: 'Summary',
+              img_url: null,
+            },
+          ],
+        });
+      }
+      if (url === '/homepage?skip=15&limit=15') {
+        return jsonResponse({
+          query: 'Top Stories',
+          new_articles_saved: 0,
+          total_articles: 20,
+          skip: 15,
+          limit: 15,
+          articles: [
+            {
+              id: null,
+              title: 'Page Two Story',
+              link: 'https://example.com/page2-1',
+              published: '2026-12-16T09:00:00Z',
+              content: 'Summary',
+              img_url: 'https://cdn.example.com/p2.jpg',
+            },
+          ],
+        });
+      }
+      if (url.startsWith('/articles/images?')) {
+        pollUrls.push(url);
+        if (pollUrls.length === 1) {
+          // Mark No Image Story failed immediately, keep Slow Publisher Story pending
+          return jsonResponse({
+            images: {},
+            images_by_link: {},
+            pending_links: ['https://example.com/slow-16s'],
+            failed_links: ['https://example.com/no-image'],
+          });
+        }
+        if (pollUrls.length < 5) {
+          return jsonResponse({
+            images: {},
+            images_by_link: {},
+            pending_links: ['https://example.com/slow-16s'],
+            failed_links: [],
+          });
+        }
+        return jsonResponse({
+          images: {},
+          images_by_link: {
+            'https://example.com/slow-16s': 'https://cdn.example.com/slow-16s.jpg',
+          },
+          pending_links: [],
+          failed_links: [],
+        });
+      }
+      return jsonResponse({});
+    });
+
+    render(<App />);
+    await screen.findByText('Slow Publisher Story');
+
+    // Poll 1 at 2s marks no-image failed and keeps slow-16s pending
+    await act(async () => {
+      jest.advanceTimersByTime(2100);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pollUrls.length).toBe(1);
+    expect(pollUrls[0]).toContain('slow-16s');
+    expect(pollUrls[0]).toContain('no-image');
+
+    // Poll 2 at 4.5s excludes previously failed no-image link
+    await act(async () => {
+      jest.advanceTimersByTime(2500);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pollUrls.length).toBe(2);
+    expect(pollUrls[1]).toContain('slow-16s');
+    expect(pollUrls[1]).not.toContain('no-image');
+
+    // Advance past 11s to the 5th poll at 16s to resolve slow image
+    await act(async () => {
+      jest.advanceTimersByTime(12000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('img', { name: 'Slow Publisher Story' })
+      ).toHaveAttribute('src', 'https://cdn.example.com/slow-16s.jpg');
+    });
+
+    // Navigate to page 2 -> no further stale page-1 polling occurs
+    const pollsBeforePage2 = pollUrls.length;
+    fireEvent.click(screen.getByRole('button', { name: /next/i }));
+    await screen.findByText('Page Two Story');
+    await act(async () => {
+      jest.advanceTimersByTime(5000);
+      await Promise.resolve();
+    });
+    expect(pollUrls.length).toBe(pollsBeforePage2);
+
+    jest.useRealTimers();
+  });
+
+  test('renders cross-publisher comparison cards and sections asynchronously, and handles failure retry', async () => {
+    window.localStorage.setItem('news_unbiased_token', 'jwt-compare');
+
+    let comparePostCount = 0;
+    let pollCompareCount = 0;
+    let failFirstCompare = true;
+
+    jest.spyOn(global, 'fetch').mockImplementation(async (url, options = {}) => {
+      if (url === '/auth/me') {
+        return jsonResponse({
+          id: 5,
+          name: 'Dev',
+          email: 'dev@example.com',
+          has_google_api_key: true,
+          google_api_key_hint: 'AIza...9999',
+        });
+      }
+      if (url === '/homepage?skip=0&limit=15') {
+        return jsonResponse({
+          query: 'Top Stories',
+          new_articles_saved: 0,
+          total_articles: 1,
+          skip: 0,
+          limit: 15,
+          articles: [
+            {
+              id: null,
+              title: 'Parliament passes clean energy act - AP',
+              link: 'https://ap.example.com/clean-energy',
+              published: '2026-12-17T10:00:00Z',
+              content: 'Parliament voted to pass the clean energy act.',
+              img_url: 'https://cdn.example.com/ap.jpg',
+            },
+          ],
+        });
+      }
+      if (url === '/articles/analyze' && options.method === 'POST') {
+        return jsonResponse({
+          article_id: 77,
+          status: 'completed',
+          summary: 'Parliament passed clean energy incentives.',
+          is_political: true,
+          bias_leaning: 'Center',
+          bias_leaning_score: 0,
+          bias_score: 18,
+          bias_explanation: 'Balanced legislative coverage.',
+          key_indicators: ['Vote tally'],
+          analysis_source: 'full_article',
+          cached: true,
+        });
+      }
+      if (url === '/articles/compare' && options.method === 'POST') {
+        comparePostCount += 1;
+        if (comparePostCount === 1 && failFirstCompare) {
+          failFirstCompare = false;
+          return jsonResponse({ article_id: 77, status: 'pending' }, { status: 202 });
+        }
+        return jsonResponse({ article_id: 77, status: 'pending' }, { status: 202 });
+      }
+      if (url === '/articles/77/comparison') {
+        pollCompareCount += 1;
+        if (pollCompareCount === 1) {
+          return jsonResponse({
+            article_id: 77,
+            status: 'failed',
+            error_message: 'RSS discovery temporarily unavailable.',
+          });
+        }
+        return jsonResponse({
+          article_id: 77,
+          status: 'completed',
+          source_context_mode: 'mixed',
+          compared_articles: [
+            {
+              title: 'Senate clears clean energy bill after debate - Reuters',
+              link: 'https://reuters.example.com/clean-energy',
+              source: 'Reuters',
+              published: '2026-12-17T11:00:00Z',
+              img_url: null,
+              content_source: 'full_article',
+              summary: 'Reuters covered the final senate vote tally and industry reaction.',
+              observations: 'Emphasized grid investment provisions.',
+            },
+          ],
+          common_facts: [
+            {
+              fact: 'The clean energy legislation passed both chambers.',
+              cited_publishers: ['AP', 'Reuters'],
+            },
+          ],
+          coverage_differences: [
+            {
+              publisher: 'Reuters',
+              emphasis: 'Market impact',
+              detail: 'Included utility company reactions.',
+            },
+          ],
+          conflicting_claims: [
+            {
+              topic: 'Cost estimate',
+              claims: [
+                { publisher: 'AP', claim: 'Estimated $12B over 5 years.' },
+                { publisher: 'Reuters', claim: 'Industry analysts cited $15B.' },
+              ],
+              resolution_note: 'Different baseline years used.',
+            },
+          ],
+          headline_framing: {
+            summary: 'Both outlets used matter-of-fact legislative headlines.',
+            comparisons: [
+              {
+                publisher: 'Reuters',
+                headline: 'Senate clears clean energy bill after debate',
+                wording_and_tone: 'Neutral legislative tone.',
+              },
+            ],
+          },
+          missing_context: [
+            {
+              detail: 'Regional utility grid deadlines',
+              reported_by: ['Reuters'],
+              context_note: 'Omitted from AP summary.',
+            },
+          ],
+          overall_comparison: 'Coverage aligns on the bill passage while varying on economic cost framing.',
+          cached: false,
+        });
+      }
+      return jsonResponse({ images: {}, images_by_link: {} });
+    });
+
+    render(<App />);
+    const card = await screen.findByRole('button', {
+      name: /Parliament passes clean energy act - AP/i,
+    });
+    fireEvent.click(card);
+
+    // Individual analysis renders first; comparison must NOT auto-run or spend tokens before user clicks Compare Publishers
+    await screen.findByText('Parliament passed clean energy incentives.');
+    await screen.findByText('How Other Publishers Cover This Story');
+    expect(comparePostCount).toBe(0);
+
+    fireEvent.click(screen.getByRole('button', { name: /compare publishers/i }));
+
+    await screen.findByText(
+      /RSS discovery temporarily unavailable/i,
+      {},
+      { timeout: 3000 }
+    );
+    expect(comparePostCount).toBe(1);
+    expect(screen.getByText('Parliament passed clean energy incentives.')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /retry comparison/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('Senate clears clean energy bill after debate - Reuters')
+      ).toBeInTheDocument();
+    }, { timeout: 3000 });
+
+    expect(screen.getByText(/Partial source depth/i)).toBeInTheDocument();
+    expect(screen.getByText('Commonly Reported Facts')).toBeInTheDocument();
+    expect(
+      screen.getByText(/The clean energy legislation passed both chambers/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText('Differences in Coverage')).toBeInTheDocument();
+    expect(screen.getByText('Conflicting Claims')).toBeInTheDocument();
+    expect(screen.getByText('Headline and Framing Analysis')).toBeInTheDocument();
+    expect(screen.getByText('Missing Context')).toBeInTheDocument();
+    expect(screen.getByText('Overall Comparison')).toBeInTheDocument();
+    const readLink = screen.getByRole('link', { name: /read article/i });
+    expect(readLink).toHaveAttribute('href', 'https://reuters.example.com/clean-energy');
+  });
+
+  test('renders AI Fact Check section with pending polling, all 4 statuses, evidence links, retry/re-check, and abort on article switch', async () => {
+    window.localStorage.setItem('news_unbiased_token', 'jwt-factcheck');
+
+    let factCheckPostCount = 0;
+    let factCheckForceFlags = [];
+    let pollAttempts = 0;
+    let abortedSignals = 0;
+
+    jest.spyOn(global, 'fetch').mockImplementation(async (url, options = {}) => {
+      if (url === '/auth/me') {
+        return jsonResponse({
+          id: 9,
+          name: 'Fact User',
+          email: 'fc@example.com',
+          has_google_api_key: true,
+          google_api_key_hint: 'AIza...8888',
+        });
+      }
+      if (url === '/homepage?skip=0&limit=15') {
+        return jsonResponse({
+          query: 'Top Stories',
+          new_articles_saved: 0,
+          total_articles: 2,
+          skip: 0,
+          limit: 15,
+          articles: [
+            {
+              id: null,
+              title: 'Central bank lowers rate by 25 bps - AP',
+              link: 'https://ap.example.com/rate-cut',
+              published: '2026-12-17T10:00:00Z',
+              content: 'The central bank lowered its benchmark rate by 25 basis points to 6.25%.',
+              img_url: null,
+            },
+            {
+              id: null,
+              title: 'Trade ministry publishes export data - Reuters',
+              link: 'https://reuters.example.com/exports',
+              published: '2026-12-17T11:00:00Z',
+              content: 'Export figures grew in November.',
+              img_url: null,
+            },
+          ],
+        });
+      }
+      if (url === '/articles/analyze' && options.method === 'POST') {
+        const body = JSON.parse(options.body || '{}');
+        if (body.link === 'https://reuters.example.com/exports') {
+          return jsonResponse({
+            article_id: 202,
+            status: 'completed',
+            summary: 'Trade exports increased in November.',
+            is_political: false,
+            bias_score: 12,
+            bias_explanation: 'Standard economic reporting.',
+            key_indicators: [],
+            analysis_source: 'full_article',
+            cached: true,
+          });
+        }
+        return jsonResponse({
+          article_id: 101,
+          status: 'completed',
+          summary: 'Central bank lowered rates by 25 bps.',
+          is_political: false,
+          bias_score: 10,
+          bias_explanation: 'Straightforward financial reporting.',
+          key_indicators: ['Central bank release'],
+          analysis_source: 'full_article',
+          cached: true,
+        });
+      }
+      if (url === '/articles/fact-check' && options.method === 'POST') {
+        const body = JSON.parse(options.body || '{}');
+        factCheckPostCount += 1;
+        factCheckForceFlags.push(Boolean(body.force));
+        if (body.link === 'https://reuters.example.com/exports') {
+          return new Promise((_resolve, reject) => {
+            if (options.signal) {
+              options.signal.addEventListener('abort', () => {
+                abortedSignals += 1;
+                const abortErr = new Error('Aborted');
+                abortErr.name = 'AbortError';
+                reject(abortErr);
+              });
+            }
+          });
+        }
+        return jsonResponse({ article_id: 101, status: 'pending' }, { status: 202 });
+      }
+      if (url === '/articles/101/fact-check') {
+        pollAttempts += 1;
+        if (pollAttempts === 1) {
+          return jsonResponse({
+            article_id: 101,
+            status: 'failed',
+            error_message: 'Fact-check rate limit exceeded temporarily.',
+          });
+        }
+        return jsonResponse({
+          article_id: 101,
+          status: 'completed',
+          fact_check_version: 1,
+          source_context_mode: 'rss_snippet',
+          overall_summary: 'One claim is supported, one partially supported, one contradicted, and one lacks evidence.',
+          coverage_note: 'Evaluated from available independent RSS snippets.',
+          claims: [
+            {
+              claim_id: 'C1',
+              claim_text: 'The central bank lowered its policy rate to 6.25%.',
+              claim_type: 'numerical',
+              importance: 'high',
+              status: 'supported',
+              explanation: 'Reuters confirmed the 25 bps cut to 6.25%.',
+              supporting_evidence: [
+                {
+                  source_id: 'S1',
+                  publisher: 'Reuters',
+                  title: 'Central bank cuts policy rate to 6.25%',
+                  url: 'https://reuters.example.com/rate-cut',
+                  published: '2026-12-17T10:30:00Z',
+                  passage: 'Policymakers lowered the benchmark rate to 6.25%.',
+                  content_source: 'rss_snippet',
+                },
+              ],
+              contradicting_evidence: [],
+              source_links: ['https://reuters.example.com/rate-cut'],
+              confidence: 'medium',
+              limitations: 'Evidence came from RSS snippets only.',
+            },
+            {
+              claim_id: 'C2',
+              claim_text: 'All seven board members voted for the cut.',
+              claim_type: 'policy_decision',
+              importance: 'medium',
+              status: 'partially_supported',
+              explanation: 'The board approved the cut, though one member dissented.',
+              supporting_evidence: [
+                {
+                  source_id: 'S2',
+                  publisher: 'BBC',
+                  title: 'Rate decision splits board',
+                  url: 'https://bbc.example.com/rate-vote',
+                  published: '2026-12-17T11:00:00Z',
+                  passage: 'Six board members backed the cut while one voted to hold.',
+                  content_source: 'full_article',
+                },
+              ],
+              contradicting_evidence: [],
+              source_links: ['https://bbc.example.com/rate-vote'],
+              confidence: 'medium',
+              limitations: '',
+            },
+            {
+              claim_id: 'C3',
+              claim_text: 'The bank simultaneously doubled commercial reserve requirements.',
+              claim_type: 'policy_decision',
+              importance: 'high',
+              status: 'contradicted',
+              explanation: 'Official policy release states reserve requirements remained unchanged.',
+              supporting_evidence: [],
+              contradicting_evidence: [
+                {
+                  source_id: 'S3',
+                  publisher: 'Financial Times',
+                  title: 'Reserve ratios held steady after cut',
+                  url: 'https://ft.example.com/reserves',
+                  published: '2026-12-17T11:15:00Z',
+                  passage: 'The bank kept commercial reserve ratios unchanged.',
+                  content_source: 'full_article',
+                },
+              ],
+              source_links: ['https://ft.example.com/reserves'],
+              confidence: 'high',
+              limitations: '',
+            },
+            {
+              claim_id: 'C4',
+              claim_text: 'Retail mortgage demand tripled the same afternoon.',
+              claim_type: 'numerical',
+              importance: 'low',
+              status: 'insufficient_evidence',
+              explanation: 'No retrieved independent reporting verifies same-day mortgage volume.',
+              supporting_evidence: [],
+              contradicting_evidence: [],
+              source_links: [],
+              confidence: 'low',
+              limitations: 'No matching primary data found.',
+            },
+          ],
+          cached: false,
+        });
+      }
+      return jsonResponse({ images: {}, images_by_link: {} });
+    });
+
+    render(<App />);
+    const firstCard = await screen.findByRole('button', {
+      name: /Central bank lowers rate by 25 bps - AP/i,
+    });
+    fireEvent.click(firstCard);
+
+    await screen.findByText('Central bank lowered rates by 25 bps.');
+    await screen.findByText('AI Fact Check');
+    expect(factCheckPostCount).toBe(0);
+
+    fireEvent.click(screen.getByRole('button', { name: /fact-check claims/i }));
+
+    // Pending poll #1 returns failed; individual summary stays intact
+    await screen.findByText(/Fact-check rate limit exceeded temporarily/i, {}, { timeout: 3000 });
+    expect(screen.getByText('Central bank lowered rates by 25 bps.')).toBeInTheDocument();
+
+    // Retry succeeds with all 4 statuses & evidence links
+    fireEvent.click(screen.getByRole('button', { name: /retry fact check/i }));
+
+    await screen.findByText(
+      /The central bank lowered its policy rate to 6.25%/i,
+      {},
+      { timeout: 3000 }
+    );
+    expect(screen.getByText('Supported')).toBeInTheDocument();
+    expect(screen.getByText('Partially Supported')).toBeInTheDocument();
+    expect(screen.getByText('Contradicted')).toBeInTheDocument();
+    expect(screen.getByText('Insufficient Evidence')).toBeInTheDocument();
+    expect(screen.getByText(/Limited source material: evidence checks relied on RSS snippets/i)).toBeInTheDocument();
+    expect(screen.getAllByText('Medium confidence').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('High confidence')).toBeInTheDocument();
+    expect(screen.getByText('Low confidence')).toBeInTheDocument();
+    expect(screen.getByText(/Policymakers lowered the benchmark rate to 6.25%/i)).toBeInTheDocument();
+    expect(screen.getByText(/The bank kept commercial reserve ratios unchanged/i)).toBeInTheDocument();
+
+    const sourceLinks = screen.getAllByRole('link', { name: /view source/i });
+    expect(sourceLinks[0]).toHaveAttribute('href', 'https://reuters.example.com/rate-cut');
+    expect(sourceLinks[2]).toHaveAttribute('href', 'https://ft.example.com/reserves');
+
+    // Re-check triggers forced regeneration
+    fireEvent.click(screen.getByRole('button', { name: /re-check/i }));
+    await waitFor(() => {
+      expect(factCheckForceFlags[factCheckForceFlags.length - 1]).toBe(true);
+    }, { timeout: 3000 });
+
+    // Switching to another article while a fact-check is in flight aborts the pending request
+    const secondCard = screen.getByRole('button', {
+      name: /Trade ministry publishes export data - Reuters/i,
+    });
+    fireEvent.click(secondCard);
+    await screen.findByText('Trade exports increased in November.');
+    fireEvent.click(screen.getByRole('button', { name: /fact-check claims/i }));
+    fireEvent.click(screen.getByRole('button', { name: /close analysis panel/i }));
+
+    await waitFor(() => {
+      expect(abortedSignals).toBeGreaterThanOrEqual(1);
+    });
   });
 });

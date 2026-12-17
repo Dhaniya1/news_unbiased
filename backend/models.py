@@ -26,17 +26,93 @@ class ArticleAnalysis(Base):
         nullable=False,
         index=True,
     )
-    summary = Column(Text, nullable=False)
-    bias_leaning = Column(String, nullable=False)
-    bias_leaning_score = Column(Integer, nullable=False)
-    bias_score = Column(Integer, nullable=False)
-    bias_explanation = Column(Text, nullable=False)
+    status = Column(String(32), nullable=False, default="completed")
+    analysis_version = Column(Integer, nullable=False, default=1)
+    model_name = Column(String(64), nullable=True)
+    error_message = Column(Text, nullable=True)
+    summary = Column(Text, nullable=True)
+    bias_leaning = Column(String, nullable=True)
+    bias_leaning_score = Column(Integer, nullable=True)
+    bias_score = Column(Integer, nullable=True)
+    bias_explanation = Column(Text, nullable=True)
     key_indicators = Column(Text, nullable=False, default="[]")
     analysis_source = Column(String, nullable=False, default="rss_snippet")
     created_at = Column(
         DateTime(timezone=True),
         nullable=False,
         default=lambda: datetime.now(timezone.utc),
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+    )
+
+
+class ArticleComparison(Base):
+    __tablename__ = "article_comparisons"
+
+    id = Column(Integer, primary_key=True, index=True)
+    article_id = Column(
+        Integer,
+        ForeignKey("articles.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+        index=True,
+    )
+    status = Column(String(32), nullable=False, default="pending")
+    comparison_version = Column(Integer, nullable=False, default=1)
+    analysis_version_used = Column(Integer, nullable=False, default=3)
+    model_name = Column(String(64), nullable=True)
+    error_message = Column(Text, nullable=True)
+    source_context_mode = Column(String(32), nullable=False, default="rss_snippet")
+    compared_urls_hash = Column(String(64), nullable=True)
+    compared_articles_json = Column(Text, nullable=False, default="[]")
+    comparison_json = Column(Text, nullable=False, default="{}")
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+    )
+
+
+class ArticleFactCheck(Base):
+    __tablename__ = "article_fact_checks"
+
+    id = Column(Integer, primary_key=True, index=True)
+    article_id = Column(
+        Integer,
+        ForeignKey("articles.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+        index=True,
+    )
+    status = Column(String(32), nullable=False, default="pending")
+    fact_check_version = Column(Integer, nullable=False, default=1)
+    model_name = Column(String(64), nullable=True)
+    error_message = Column(Text, nullable=True)
+    claims_json = Column(Text, nullable=False, default="[]")
+    sources_json = Column(Text, nullable=False, default="[]")
+    overall_summary = Column(Text, nullable=True)
+    coverage_note = Column(Text, nullable=True)
+    source_context_mode = Column(String(32), nullable=False, default="rss_snippet")
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
     )
 
 

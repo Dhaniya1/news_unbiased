@@ -49,6 +49,18 @@ async function requestJson(url, options) {
   return data;
 }
 
+export async function fetchHomepageFeed({ skip = 0, limit = 15, signal } = {}) {
+  const params = new URLSearchParams({
+    skip: String(skip),
+    limit: String(limit),
+  });
+
+  return requestJson(`${API_BASE_URL}/homepage?${params.toString()}`, {
+    method: 'GET',
+    signal,
+  });
+}
+
 export async function searchArticles({ query, skip = 0, limit = 20, signal } = {}) {
   const params = new URLSearchParams({
     query: String(query ?? ''),
@@ -63,13 +75,34 @@ export async function searchArticles({ query, skip = 0, limit = 20, signal } = {
 }
 
 export async function analyzeArticle({
+  article,
   articleId,
   force = false,
   token = null,
   signal,
 } = {}) {
-  const query = force ? '?force=true' : '';
   const headers = token ? { Authorization: `Bearer ${token}` } : {};
+
+  if (article && article.link) {
+    return requestJson(`${API_BASE_URL}/articles/analyze`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...headers,
+      },
+      body: JSON.stringify({
+        title: article.title || null,
+        link: article.link,
+        published: article.published || null,
+        content: article.content || null,
+        img_url: article.img_url || null,
+        force: Boolean(force),
+      }),
+      signal,
+    });
+  }
+
+  const query = force ? '?force=true' : '';
   return requestJson(
     `${API_BASE_URL}/articles/${encodeURIComponent(articleId)}/analyze${query}`,
     {
@@ -80,11 +113,150 @@ export async function analyzeArticle({
   );
 }
 
-export async function fetchArticleImages({ ids, signal } = {}) {
-  if (!Array.isArray(ids) || ids.length === 0) {
-    return { images: {} };
+export async function fetchArticleAnalysis({
+  articleId,
+  token = null,
+  signal,
+} = {}) {
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  return requestJson(
+    `${API_BASE_URL}/articles/${encodeURIComponent(articleId)}/analysis`,
+    {
+      method: 'GET',
+      headers,
+      signal,
+    }
+  );
+}
+
+export async function compareArticle({
+  article,
+  articleId,
+  force = false,
+  token = null,
+  signal,
+} = {}) {
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+
+  if (article && article.link) {
+    return requestJson(`${API_BASE_URL}/articles/compare`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...headers,
+      },
+      body: JSON.stringify({
+        title: article.title || null,
+        link: article.link,
+        published: article.published || null,
+        content: article.content || null,
+        img_url: article.img_url || null,
+        force: Boolean(force),
+      }),
+      signal,
+    });
   }
-  const params = new URLSearchParams({ ids: ids.join(',') });
+
+  const query = force ? '?force=true' : '';
+  return requestJson(
+    `${API_BASE_URL}/articles/${encodeURIComponent(articleId)}/compare${query}`,
+    {
+      method: 'POST',
+      headers,
+      signal,
+    }
+  );
+}
+
+export async function fetchArticleComparison({
+  articleId,
+  token = null,
+  signal,
+} = {}) {
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  return requestJson(
+    `${API_BASE_URL}/articles/${encodeURIComponent(articleId)}/comparison`,
+    {
+      method: 'GET',
+      headers,
+      signal,
+    }
+  );
+}
+
+export async function factCheckArticle({
+  article,
+  articleId,
+  force = false,
+  token = null,
+  signal,
+} = {}) {
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+
+  if (article && article.link) {
+    return requestJson(`${API_BASE_URL}/articles/fact-check`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...headers,
+      },
+      body: JSON.stringify({
+        title: article.title || null,
+        link: article.link,
+        published: article.published || null,
+        content: article.content || null,
+        img_url: article.img_url || null,
+        force: Boolean(force),
+      }),
+      signal,
+    });
+  }
+
+  const query = force ? '?force=true' : '';
+  return requestJson(
+    `${API_BASE_URL}/articles/${encodeURIComponent(articleId)}/fact-check${query}`,
+    {
+      method: 'POST',
+      headers,
+      signal,
+    }
+  );
+}
+
+export async function fetchArticleFactCheck({
+  articleId,
+  token = null,
+  signal,
+} = {}) {
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  return requestJson(
+    `${API_BASE_URL}/articles/${encodeURIComponent(articleId)}/fact-check`,
+    {
+      method: 'GET',
+      headers,
+      signal,
+    }
+  );
+}
+
+export async function fetchArticleImages({ ids = [], links = [], signal } = {}) {
+  const cleanIds = Array.isArray(ids) ? ids.filter((id) => id != null) : [];
+  const cleanLinks = Array.isArray(links)
+    ? links.filter((link) => typeof link === 'string' && link.trim())
+    : [];
+
+  if (cleanIds.length === 0 && cleanLinks.length === 0) {
+    return { images: {}, images_by_link: {} };
+  }
+
+  const params = new URLSearchParams();
+  if (cleanIds.length > 0) {
+    params.set('ids', cleanIds.join(','));
+  }
+  cleanLinks.forEach((link) => {
+    params.append('links', link);
+  });
+
   return requestJson(`${API_BASE_URL}/articles/images?${params.toString()}`, {
     method: 'GET',
     signal,
