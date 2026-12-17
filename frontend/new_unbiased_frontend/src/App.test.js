@@ -1740,4 +1740,344 @@ describe('News Unbiased RSS-first frontend integration', () => {
       expect(abortedSignals).toBeGreaterThanOrEqual(1);
     });
   });
+
+  test('renders Daily Briefing UI, handles empty/error/generate/regenerate/duration switch, Web Speech playback, cleanup, and article navigation', async () => {
+    window.localStorage.setItem('news_unbiased_token', 'jwt-briefing');
+
+    const originalSpeechSynthesis = window.speechSynthesis;
+    const originalUtterance = window.SpeechSynthesisUtterance;
+    const spokenUtterances = [];
+    const synthMock = {
+      speak: jest.fn((utterance) => {
+        spokenUtterances.push(utterance);
+      }),
+      pause: jest.fn(),
+      resume: jest.fn(),
+      cancel: jest.fn(),
+      getVoices: jest.fn(() => [
+        { name: 'English (espeak)', lang: 'en-US', localService: true, voiceURI: 'espeak-en' },
+        { name: 'Google US English', lang: 'en-US', localService: false, voiceURI: 'Google US English' },
+        { name: 'Google UK English Female', lang: 'en-GB', localService: false, voiceURI: 'Google UK English Female' },
+      ]),
+      addEventListener: jest.fn(),
+      removeEventListener: jest.fn(),
+    };
+
+    class MockUtterance {
+      constructor(text) {
+        this.text = text;
+        this.lang = '';
+        this.rate = 1;
+        this.voice = null;
+        this.onend = null;
+        this.onerror = null;
+      }
+    }
+
+    Object.defineProperty(window, 'speechSynthesis', {
+      configurable: true,
+      writable: true,
+      value: synthMock,
+    });
+    Object.defineProperty(window, 'SpeechSynthesisUtterance', {
+      configurable: true,
+      writable: true,
+      value: MockUtterance,
+    });
+
+    const generateBodies = [];
+    let pollCalls = 0;
+
+    try {
+      jest.spyOn(global, 'fetch').mockImplementation(async (url, options = {}) => {
+        if (url === '/auth/me') {
+          return jsonResponse({
+            id: 11,
+            name: 'Listener',
+            email: 'listener@example.com',
+            has_google_api_key: true,
+            google_api_key_hint: 'AIza...7777',
+          });
+        }
+        if (url === '/homepage?skip=0&limit=15') {
+          return jsonResponse({
+            query: 'Top Stories',
+            new_articles_saved: 0,
+            total_articles: 1,
+            skip: 0,
+            limit: 15,
+            articles: [
+              {
+                id: null,
+                title: 'Grid treaty signed in Brussels - AP',
+                link: 'https://ap.example.com/grid-treaty',
+                published: '2026-12-17T08:00:00Z',
+                content: 'Energy ministers finalized the cross-border power grid agreement.',
+                img_url: null,
+              },
+            ],
+          });
+        }
+        if (url === '/briefings/latest?duration_type=standard') {
+          return jsonResponse({ detail: 'No audio briefing available.' }, { status: 404 });
+        }
+        if (url === '/briefings/latest?duration_type=quick') {
+          return jsonResponse({
+            id: 302,
+            briefing_date: '2026-12-17',
+            duration_type: 'quick',
+            status: 'completed',
+            briefing_version: 1,
+            estimated_duration_seconds: 120,
+            story_count: 1,
+            source_context_mode: 'rss_snippet',
+            intro: 'Good morning! Here is your quick briefing.',
+            closing: 'Thank you for listening.',
+            script: 'Good morning! Here is your quick briefing.\n\nQuick update on grid treaty.\n\nThank you for listening.',
+            segments: [
+              {
+                story_index: 1,
+                headline: 'Grid treaty signed in Brussels - AP',
+                topic: 'Energy',
+                spoken_text: 'First, energy ministers signed the Brussels grid treaty.',
+                story_summary: 'Ministers finalized cross-border grid rules.',
+              },
+            ],
+            articles: [
+              {
+                story_index: 1,
+                title: 'Grid treaty signed in Brussels - AP',
+                link: 'https://ap.example.com/grid-treaty',
+                source: 'AP',
+                published: '2026-12-17T08:00:00Z',
+                summary: 'Ministers finalized cross-border grid rules.',
+                topic: 'Energy',
+                content_source: 'rss_snippet',
+              },
+            ],
+            cached: true,
+          });
+        }
+        if (url === '/briefings/generate' && options.method === 'POST') {
+          const parsedBody = JSON.parse(options.body || '{}');
+          generateBodies.push(parsedBody);
+          return jsonResponse({ id: 301, briefing_date: '2026-12-17', duration_type: parsedBody.duration_type, status: 'pending' }, { status: 202 });
+        }
+        if (url === '/briefings/301') {
+          pollCalls += 1;
+          if (pollCalls === 1) {
+            return jsonResponse({
+              id: 301,
+              briefing_date: '2026-12-17',
+              duration_type: 'standard',
+              status: 'failed',
+              error_message: 'Temporary Gemini timeout during briefing script generation.',
+            });
+          }
+          return jsonResponse({
+            id: 301,
+            briefing_date: '2026-12-17',
+            duration_type: 'standard',
+            status: 'completed',
+            briefing_version: 1,
+            estimated_duration_seconds: 290,
+            story_count: 2,
+            source_context_mode: 'mixed',
+            intro: 'Good morning! Here are today’s top stories from News Unbiased.',
+            closing: 'That wraps up your daily briefing.',
+            script: 'Good morning! Here are today’s top stories.\n\nFirst, India manufacturing rose.\n\nThank you.',
+            segments: [
+              {
+                story_index: 1,
+                headline: 'India manufacturing expands 7.4% in Q3 - Reuters',
+                topic: 'Economy',
+                spoken_text: 'First, India manufacturing output expanded 7.4 percent in the third quarter.',
+                story_summary: 'Manufacturing growth lifted third-quarter output to 7.4%.',
+              },
+              {
+                story_index: 2,
+                headline: 'EU approves clean power grid link - BBC',
+                topic: 'Climate',
+                spoken_text: 'Turning to Europe, lawmakers approved a clean electricity interconnect plan.',
+                story_summary: 'New interconnect rules link regional offshore wind networks.',
+              },
+            ],
+            articles: [
+              {
+                story_index: 1,
+                title: 'India manufacturing expands 7.4% in Q3 - Reuters',
+                link: 'https://reuters.example.com/india-mfg',
+                source: 'Reuters',
+                published: '2026-12-17T09:00:00Z',
+                summary: 'Manufacturing growth lifted third-quarter output to 7.4%.',
+                topic: 'Economy',
+                content_source: 'full_article',
+              },
+              {
+                story_index: 2,
+                title: 'EU approves clean power grid link - BBC',
+                link: 'https://bbc.example.com/eu-grid',
+                source: 'BBC',
+                published: '2026-12-17T10:00:00Z',
+                summary: 'New interconnect rules link regional offshore wind networks.',
+                topic: 'Climate',
+                content_source: 'rss_snippet',
+              },
+            ],
+            cached: false,
+          });
+        }
+        if (url === '/articles/analyze' && options.method === 'POST') {
+          return jsonResponse({
+            article_id: 505,
+            status: 'completed',
+            summary: 'Manufacturing output rose 7.4% in the third quarter.',
+            is_political: false,
+            bias_score: 14,
+            bias_explanation: 'Data-driven economic report.',
+            key_indicators: ['GDP release'],
+            analysis_source: 'full_article',
+            cached: true,
+          });
+        }
+        return jsonResponse({ images: {}, images_by_link: {} });
+      });
+
+      render(<App />);
+      await screen.findByText('Grid treaty signed in Brussels - AP');
+
+      // Open Daily Briefing -> 404 latest renders helpful empty state
+      fireEvent.click(screen.getByRole('button', { name: /daily briefing/i }));
+      await screen.findByText('Your Daily News Briefing');
+      await screen.findByText(/No standard audio briefing is loaded yet/i);
+
+      // Generate -> first poll returns failed state cleanly
+      fireEvent.click(screen.getByRole('button', { name: /generate briefing/i }));
+      await screen.findByText(/Temporary Gemini timeout during briefing script generation/i, {}, { timeout: 3000 });
+
+      // Retry succeeds with completed briefing + stories
+      fireEvent.click(screen.getByRole('button', { name: /^retry$/i }));
+      await screen.findByText('India manufacturing expands 7.4% in Q3 - Reuters', {}, { timeout: 3000 });
+      expect(screen.getByText(/2 stories included/i)).toBeInTheDocument();
+      expect(screen.getByText(/Date: 2026-12-17/i)).toBeInTheDocument();
+
+      // Test Web Speech audio controls: Play -> Pause -> Resume -> 2nd most popular voice -> Speed -> Restart
+      fireEvent.click(screen.getByRole('button', { name: /play briefing/i }));
+      expect(synthMock.speak).toHaveBeenCalled();
+      expect(spokenUtterances[0].voice.name).toBe('Google UK English Female');
+      expect(spokenUtterances[0].lang).toBe('en-GB');
+      expect(screen.getByRole('combobox', { name: /briefing voice model/i })).toHaveValue(
+        'Google UK English Female'
+      );
+      expect(screen.getByRole('button', { name: /^pause$/i })).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /^pause$/i }));
+      expect(synthMock.pause).toHaveBeenCalled();
+      expect(screen.getByRole('button', { name: /^resume$/i })).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /^resume$/i }));
+      expect(synthMock.resume).toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole('button', { name: '1.25x' }));
+      expect(spokenUtterances[spokenUtterances.length - 1].rate).toBe(1.25);
+
+      fireEvent.click(screen.getByRole('button', { name: /^restart$/i }));
+      expect(synthMock.cancel).toHaveBeenCalled();
+
+      // Clicking an article mentioned in the briefing skips audio playback & timestamp directly to that story
+      const storyJumpButton = screen.getByRole('button', {
+        name: /Skip audio briefing to Story 2: EU approves clean power grid link - BBC/i,
+      });
+      fireEvent.click(storyJumpButton);
+      expect(
+        spokenUtterances[spokenUtterances.length - 1].text
+      ).toMatch(/Turning to Europe, lawmakers approved a clean electricity interconnect plan/i);
+      const timelineSlider = screen.getByRole('slider', { name: /audio briefing timeline/i });
+      expect(Number(timelineSlider.getAttribute('aria-valuenow'))).toBeGreaterThan(0);
+
+      // Clicking on the audio timeline skips directly to the matching timestamp position
+      jest.spyOn(timelineSlider, 'getBoundingClientRect').mockReturnValue({
+        left: 0,
+        top: 0,
+        width: 200,
+        height: 10,
+        right: 200,
+        bottom: 10,
+      });
+      fireEvent.click(timelineSlider, { clientX: 100 }); // 50%
+      expect(Number(timelineSlider.getAttribute('aria-valuenow'))).toBeGreaterThanOrEqual(20);
+      fireEvent.click(timelineSlider, { clientX: 199 }); // End / closing segment
+      expect(
+        spokenUtterances[spokenUtterances.length - 1].text
+      ).toMatch(/That wraps up your daily briefing/i);
+
+      // Jump back cleanly to Story 1 and inspect AI analysis without stopping playback
+      fireEvent.click(
+        screen.getByRole('button', {
+          name: /Skip audio briefing to Story 1: India manufacturing expands 7\.4% in Q3 - Reuters/i,
+        })
+      );
+
+      // Navigate to an article from the briefing without stopping audio playback
+      const inspectButtons = screen.getAllByRole('button', { name: /inspect ai analysis/i });
+      fireEvent.click(inspectButtons[0]);
+      await screen.findByText('Manufacturing output rose 7.4% in the third quarter.');
+      expect(screen.getByRole('button', { name: /^pause$/i })).toBeInTheDocument();
+
+      // Focusing a non-input part of the page and pressing Space pauses/resumes active audio briefing
+      const summaryParagraph = screen.getByText('Manufacturing output rose 7.4% in the third quarter.');
+      fireEvent.keyDown(summaryParagraph, { key: ' ', code: 'Space' });
+      expect(synthMock.pause).toHaveBeenCalled();
+      expect(screen.getByRole('button', { name: /^resume$/i })).toBeInTheDocument();
+
+      fireEvent.keyDown(summaryParagraph, { key: ' ', code: 'Space' });
+      expect(synthMock.resume).toHaveBeenCalled();
+      expect(screen.getByRole('button', { name: /^pause$/i })).toBeInTheDocument();
+
+      // Pressing Space inside search input must NOT pause/play the briefing
+      const pauseCountBeforeSearch = synthMock.pause.mock.calls.length;
+      const searchInput = screen.getByRole('searchbox', { name: /search news topics/i });
+      fireEvent.keyDown(searchInput, { key: ' ', code: 'Space' });
+      expect(synthMock.pause.mock.calls.length).toBe(pauseCountBeforeSearch);
+
+      // Safe original link renders cleanly
+      const originalLinks = screen.getAllByRole('link', { name: /read original/i });
+      expect(originalLinks[0]).toHaveAttribute('href', 'https://reuters.example.com/india-mfg');
+
+      // Regenerate sends force: true
+      fireEvent.click(screen.getByRole('button', { name: /regenerate briefing/i }));
+      await waitFor(() => {
+        expect(generateBodies.some((b) => b.force === true && b.duration_type === 'standard')).toBe(true);
+      }, { timeout: 3000 });
+      await screen.findByRole('button', { name: /play briefing/i }, { timeout: 3000 });
+
+      // Switching duration loads Quick briefing and stops active playback cleanly
+      const cancelsBeforeSwitch = synthMock.cancel.mock.calls.length;
+      fireEvent.click(screen.getByRole('button', { name: /quick/i }));
+      expect(synthMock.cancel.mock.calls.length).toBeGreaterThan(cancelsBeforeSwitch);
+      await screen.findByText(/Ministers finalized cross-border grid rules/i);
+
+      // Closing Daily Briefing stops audio playback and hides section
+      const cancelsBeforeClose = synthMock.cancel.mock.calls.length;
+      fireEvent.click(screen.getByRole('button', { name: /close daily briefing/i }));
+      expect(synthMock.cancel.mock.calls.length).toBeGreaterThan(cancelsBeforeClose);
+      expect(screen.queryByText('Your Daily News Briefing')).not.toBeInTheDocument();
+
+      // Pressing Space when Daily Briefing is closed/inactive must not start playback
+      const speakCallsAfterClose = synthMock.speak.mock.calls.length;
+      fireEvent.keyDown(document.body, { key: ' ', code: 'Space' });
+      expect(synthMock.speak.mock.calls.length).toBe(speakCallsAfterClose);
+    } finally {
+      Object.defineProperty(window, 'speechSynthesis', {
+        configurable: true,
+        writable: true,
+        value: originalSpeechSynthesis,
+      });
+      Object.defineProperty(window, 'SpeechSynthesisUtterance', {
+        configurable: true,
+        writable: true,
+        value: originalUtterance,
+      });
+    }
+  }, 10000);
 });

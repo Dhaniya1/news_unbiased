@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -181,6 +181,52 @@ class ArticleFactCheckResponse(BaseModel):
     coverage_note: str = ""
     source_context_mode: str = "rss_snippet"
     cached: bool = False
+
+
+class BriefingGenerateRequest(BaseModel):
+    duration_type: Literal["quick", "standard", "detailed"] = "standard"
+    force: bool = False
+
+
+class BriefingArticleItem(BaseModel):
+    story_index: int
+    title: str
+    link: str
+    source: Optional[str] = None
+    published: Optional[str] = None
+    img_url: Optional[str] = None
+    summary: str = ""
+    topic: Optional[str] = None
+    content_source: str = "rss_snippet"
+
+
+class BriefingSegmentItem(BaseModel):
+    story_index: int
+    headline: str = ""
+    topic: Optional[str] = None
+    spoken_text: str
+    story_summary: str = ""
+
+
+class AudioBriefingResponse(BaseModel):
+    id: int
+    briefing_date: str
+    duration_type: str = "standard"
+    status: str = "pending"
+    briefing_version: int = 1
+    model_name: Optional[str] = None
+    error_message: Optional[str] = None
+    estimated_duration_seconds: int = 0
+    story_count: int = 0
+    source_context_mode: str = "rss_snippet"
+    script: str = ""
+    intro: str = ""
+    closing: str = ""
+    segments: list[BriefingSegmentItem] = Field(default_factory=list)
+    articles: list[BriefingArticleItem] = Field(default_factory=list)
+    cached: bool = False
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
 
 
 class SignupRequest(BaseModel):

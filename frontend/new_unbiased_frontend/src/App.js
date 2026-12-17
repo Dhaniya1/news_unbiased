@@ -8,13 +8,21 @@ import {
   fetchArticleComparison,
   fetchArticleFactCheck,
   fetchArticleImages,
+  fetchAudioBriefingById,
   fetchCurrentUser,
   fetchHomepageFeed,
+  fetchLatestAudioBriefing,
+  generateAudioBriefing,
   loginUser,
   saveGoogleApiKey,
   searchArticles,
   signupUser,
 } from './api/newsApi';
+import {
+  ALLOWED_PLAYBACK_RATES,
+  createTtsBriefingPlayer,
+  isSpeechSynthesisSupported,
+} from './audio/ttsPlayer';
 import logo from './assets/logo.jpg';
 import './App.css';
 
@@ -702,6 +710,450 @@ function FactCheckedClaimCard({ claim }) {
   );
 }
 
+const BRIEFING_DURATION_OPTIONS = [
+  { id: 'quick', label: 'Quick', meta: '~2 min' },
+  { id: 'standard', label: 'Standard', meta: '~5 min' },
+  { id: 'detailed', label: 'Detailed', meta: '~10 min' },
+];
+
+function formatClockTime(totalSec) {
+  const safe = Math.max(0, Math.round(Number(totalSec) || 0));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+function formatBriefingDurationEstimate(totalSec) {
+  const safe = Math.max(0, Math.round(Number(totalSec) || 0));
+  if (safe < 60) {
+    return `~${safe} sec`;
+  }
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return secs >= 15 ? `~${mins} min ${secs} sec` : `~${mins} min`;
+}
+
+function DailyBriefingSection({
+  briefing,
+  durationType,
+  loading,
+  statusText,
+  error,
+  ttsState,
+  isSignedIn,
+  selectedArticle,
+  onSelectDuration,
+  onGenerate,
+  onRegenerate,
+  onPlayPause,
+  onRestart,
+  onChangeRate,
+  onChangeVoice,
+  onSeek,
+  onJumpToStory,
+  onNavigateToArticle,
+  onClose,
+  onOpenApiKeySetup,
+}) {
+  const selectedDurationMeta =
+    BRIEFING_DURATION_OPTIONS.find((opt) => opt.id === durationType) ||
+    BRIEFING_DURATION_OPTIONS[1];
+  const hasCompleted = Boolean(
+    briefing && briefing.status === 'completed' && briefing.script
+  );
+  const stories =
+    hasCompleted && Array.isArray(briefing.articles) ? briefing.articles : [];
+  const storyCount = hasCompleted
+    ? briefing.story_count || stories.length
+    : 0;
+  const playLabel =
+    ttsState.status === 'playing'
+      ? 'Pause'
+      : ttsState.status === 'paused'
+        ? 'Resume'
+        : 'Play Briefing';
+  const needsApiKeyOrAuth =
+    typeof error === 'string' &&
+    /api key|log in|authentication/i.test(error);
+
+  function handleTimelineClick(event) {
+    if (!ttsState.supported || typeof onSeek !== 'function') {
+      return;
+    }
+    const rect = event.currentTarget.getBoundingClientRect();
+    const width = rect && rect.width ? rect.width : 0;
+    if (width <= 0) {
+      return;
+    }
+    const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / width));
+    onSeek(ratio);
+  }
+
+  function handleTimelineKeyDown(event) {
+    if (!ttsState.supported || typeof onSeek !== 'function') {
+      return;
+    }
+    const currentRatio = (ttsState.progress || 0) / 100;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      onSeek(Math.min(1, currentRatio + 0.05));
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
+      event.preventDefault();
+      onSeek(Math.max(0, currentRatio - 0.05));
+    }
+  }
+
+  return (
+    <section
+      className="briefing-section"
+      aria-label="Daily Briefing"
+      aria-labelledby="daily-briefing-heading"
+    >
+      <div className="briefing-header">
+        <div>
+          <span className="analysis-pane-eyebrow">Audio News Digest</span>
+          <h2 id="daily-briefing-heading" className="briefing-heading">
+            Your Daily News Briefing
+          </h2>
+          <p className="briefing-subtitle">
+            Listen to a natural, conversational summary of today&rsquo;s top independent stories.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          className="pane-close-button"
+          onClick={onClose}
+          aria-label="Close daily briefing"
+        >
+          &times;
+        </button>
+      </div>
+
+      <div className="briefing-toolbar">
+        <div
+          className="briefing-duration-group"
+          role="group"
+          aria-label="Briefing duration options"
+        >
+          {BRIEFING_DURATION_OPTIONS.map((option) => {
+            const isSelected = durationType === option.id;
+            return (
+              <button
+                key={option.id}
+                type="button"
+                className={`briefing-duration-pill ${isSelected ? 'is-selected' : ''}`}
+                aria-pressed={isSelected}
+                onClick={() => onSelectDuration(option.id)}
+              >
+                <span>{option.label}</span>
+                <span className="briefing-duration-meta">{option.meta}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="briefing-actions">
+          {hasCompleted ? (
+            <button
+              type="button"
+              className="comparison-refresh-button"
+              onClick={onRegenerate}
+              disabled={loading}
+            >
+              Regenerate Briefing
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="comparison-trigger-button"
+              onClick={onGenerate}
+              disabled={loading}
+            >
+              Generate Briefing
+            </button>
+          )}
+        </div>
+      </div>
+
+      {hasCompleted && (
+        <div className="briefing-meta-row">
+          <span className="briefing-meta-pill">
+            Date: {briefing.briefing_date}
+          </span>
+          <span className="briefing-meta-pill">
+            Duration: {formatBriefingDurationEstimate(briefing.estimated_duration_seconds)}
+          </span>
+          <span className="briefing-meta-pill">
+            {storyCount} {storyCount === 1 ? 'story' : 'stories'} included
+          </span>
+          <span className="comparison-depth-tag">
+            {briefing.source_context_mode === 'full_article'
+              ? 'Full articles'
+              : briefing.source_context_mode === 'mixed'
+                ? 'Mixed sources'
+                : 'RSS snippets'}
+          </span>
+        </div>
+      )}
+
+      {loading && (
+        <div className="status-banner status-loading" role="status" aria-live="polite">
+          {statusText || `Preparing your ${selectedDurationMeta.label.toLowerCase()} daily briefing...`}
+        </div>
+      )}
+
+      {error && !loading && (
+        <div className="status-banner status-error" role="alert">
+          <span>{error}</span>
+          <div className="error-actions">
+            {needsApiKeyOrAuth && (
+              <button
+                type="button"
+                className="retry-button"
+                onClick={onOpenApiKeySetup}
+              >
+                {isSignedIn ? 'Add Google API Key' : 'Log in'}
+              </button>
+            )}
+            <button
+              type="button"
+              className="retry-button"
+              onClick={onGenerate}
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!hasCompleted && !loading && !error && (
+        <div className="briefing-empty-state">
+          <p>
+            No {selectedDurationMeta.label.toLowerCase()} audio briefing is loaded yet for today.
+            Choose a duration above and click <strong>Generate Briefing</strong> (uses your Google API key tokens).
+          </p>
+        </div>
+      )}
+
+      {hasCompleted && !loading && (
+        <>
+          <div className="briefing-player-card" aria-label="Briefing audio player">
+            <div className="briefing-player-controls">
+              <button
+                type="button"
+                className="briefing-play-button"
+                onClick={onPlayPause}
+                disabled={!ttsState.supported}
+              >
+                {playLabel}
+              </button>
+              <button
+                type="button"
+                className="briefing-secondary-button"
+                onClick={onRestart}
+                disabled={!ttsState.supported}
+              >
+                Restart
+              </button>
+
+              <div className="briefing-speed-group" aria-label="Playback speed">
+                <span className="briefing-speed-label">Speed:</span>
+                {ALLOWED_PLAYBACK_RATES.map((speed) => (
+                  <button
+                    key={speed}
+                    type="button"
+                    className={`briefing-speed-pill ${
+                      ttsState.rate === speed ? 'is-active' : ''
+                    }`}
+                    aria-pressed={ttsState.rate === speed}
+                    onClick={() => onChangeRate(speed)}
+                    disabled={!ttsState.supported}
+                  >
+                    {speed}x
+                  </button>
+                ))}
+              </div>
+
+              {Array.isArray(ttsState.availableVoices) &&
+                ttsState.availableVoices.length > 0 && (
+                  <label className="briefing-voice-group">
+                    <span className="briefing-speed-label">Voice:</span>
+                    <select
+                      className="briefing-voice-select"
+                      aria-label="Briefing voice model"
+                      value={ttsState.activeVoiceUri || ''}
+                      onChange={(event) => onChangeVoice(event.target.value)}
+                      disabled={!ttsState.supported}
+                    >
+                      {ttsState.availableVoices.map((voiceOpt) => (
+                        <option key={voiceOpt.id} value={voiceOpt.id}>
+                          {voiceOpt.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+            </div>
+
+            <div className="briefing-progress-wrap">
+              <div className="briefing-now-playing">
+                <span className="briefing-now-label">
+                  {ttsState.status === 'playing'
+                    ? 'Now playing:'
+                    : ttsState.status === 'paused'
+                      ? 'Paused on:'
+                      : ttsState.status === 'ended'
+                        ? 'Finished:'
+                        : 'Ready:'}
+                </span>
+                <span className="briefing-now-title">
+                  {ttsState.currentHeadline || `${selectedDurationMeta.label} News Briefing`}
+                </span>
+                <span className="briefing-time-readout">
+                  {formatClockTime(ttsState.elapsedSeconds)} /{' '}
+                  {formatClockTime(
+                    ttsState.totalSeconds || briefing.estimated_duration_seconds
+                  )}
+                </span>
+              </div>
+
+              <div
+                className={`briefing-progress-track ${
+                  ttsState.supported ? 'is-interactive' : ''
+                }`}
+                role="slider"
+                tabIndex={ttsState.supported ? 0 : -1}
+                aria-valuenow={ttsState.progress}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-label="Audio briefing timeline"
+                title={
+                  ttsState.supported
+                    ? 'Click anywhere on the timeline to skip to that timestamp'
+                    : undefined
+                }
+                onClick={handleTimelineClick}
+                onKeyDown={handleTimelineKeyDown}
+              >
+                <div
+                  className="briefing-progress-fill"
+                  style={{ width: `${ttsState.progress}%` }}
+                >
+                  <span className="briefing-progress-thumb" aria-hidden="true" />
+                </div>
+              </div>
+            </div>
+
+            {(!ttsState.supported || ttsState.status === 'error') && ttsState.errorMessage && (
+              <p className="analysis-limited-note">{ttsState.errorMessage}</p>
+            )}
+          </div>
+
+          <details className="briefing-script-details">
+            <summary className="briefing-script-toggle">
+              Read spoken briefing transcript
+            </summary>
+            <div className="briefing-script-body">{briefing.script}</div>
+          </details>
+
+          {stories.length > 0 && (
+            <div className="briefing-stories-section">
+              <h3 className="briefing-stories-heading">Stories in This Briefing</h3>
+              <ol className="briefing-stories-list">
+                {stories.map((story) => {
+                  const isActivePlaying =
+                    ttsState.currentStoryIndex === story.story_index &&
+                    (ttsState.status === 'playing' || ttsState.status === 'paused');
+                  const isSelectedForAnalysis = Boolean(
+                    selectedArticle && getArticleKey(selectedArticle) === getArticleKey(story)
+                  );
+                  const validUrl = isSafeHttpUrl(story.link);
+
+                  return (
+                    <li
+                      key={`${story.story_index}-${story.link}`}
+                      className={`briefing-story-card ${
+                        isActivePlaying ? 'is-playing-story' : ''
+                      } ${isSelectedForAnalysis ? 'is-selected-story' : ''}`}
+                    >
+                      <button
+                        type="button"
+                        className="briefing-story-seek-button"
+                        onClick={() => onJumpToStory(story.story_index)}
+                        disabled={!ttsState.supported}
+                        aria-label={`Skip audio briefing to Story ${story.story_index}: ${story.title}`}
+                        title={
+                          ttsState.supported
+                            ? 'Click to skip audio briefing to this story'
+                            : undefined
+                        }
+                      >
+                        <div className="briefing-story-top">
+                          <div className="briefing-story-badges">
+                            <span className="briefing-story-index">
+                              Story {story.story_index}
+                            </span>
+                            {story.topic && (
+                              <span className="factcheck-type-tag">{story.topic}</span>
+                            )}
+                            {story.source && (
+                              <span className="article-source">{story.source}</span>
+                            )}
+                          </div>
+                          {story.published && (
+                            <time className="article-date" dateTime={story.published}>
+                              {formatPublishedDate(story.published)}
+                            </time>
+                          )}
+                        </div>
+
+                        <h4 className="briefing-story-title">{story.title}</h4>
+                        {story.summary && (
+                          <p className="briefing-story-summary">{story.summary}</p>
+                        )}
+                      </button>
+
+                      <div className="briefing-story-actions">
+                        {ttsState.supported && (
+                          <button
+                            type="button"
+                            className="comparison-refresh-button"
+                            onClick={() => onJumpToStory(story.story_index)}
+                          >
+                            {isActivePlaying ? 'Replay story' : 'Play from story'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="comparison-refresh-button"
+                          onClick={() => onNavigateToArticle(story)}
+                        >
+                          Inspect AI Analysis
+                        </button>
+                        {validUrl && (
+                          <a
+                            className="comparison-card-link"
+                            href={story.link}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            Read original
+                          </a>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ol>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 function ArticleAnalysisPanel({
   article,
   analysis,
@@ -1298,6 +1750,26 @@ function App() {
   const [factCheckStatusText, setFactCheckStatusText] = useState(null);
   const [factCheckError, setFactCheckError] = useState(null);
 
+  const [briefingOpen, setBriefingOpen] = useState(false);
+  const [briefingDuration, setBriefingDuration] = useState('standard');
+  const [briefingByDuration, setBriefingByDuration] = useState({});
+  const [briefingLoading, setBriefingLoading] = useState(false);
+  const [briefingStatusText, setBriefingStatusText] = useState(null);
+  const [briefingError, setBriefingError] = useState(null);
+  const [ttsState, setTtsState] = useState(() => ({
+    supported: isSpeechSynthesisSupported(),
+    status: isSpeechSynthesisSupported() ? 'idle' : 'unsupported',
+    rate: 1,
+    progress: 0,
+    elapsedSeconds: 0,
+    totalSeconds: 0,
+    currentStoryIndex: null,
+    currentHeadline: '',
+    errorMessage: isSpeechSynthesisSupported()
+      ? null
+      : 'Browser speech synthesis is unavailable in this environment. You can still read the full briefing script and story summaries below.',
+  }));
+
   const [authToken, setAuthToken] = useState(getInitialToken);
   const [currentUser, setCurrentUser] = useState(null);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
@@ -1316,6 +1788,9 @@ function App() {
   const activeComparisonKeyRef = useRef(null);
   const factCheckAbortRef = useRef(null);
   const activeFactCheckKeyRef = useRef(null);
+  const briefingAbortRef = useRef(null);
+  const activeBriefingDurationRef = useRef(null);
+  const ttsPlayerRef = useRef(null);
   const userMenuRef = useRef(null);
   const skipNextAuthFetchRef = useRef(false);
 
@@ -1387,6 +1862,66 @@ function App() {
   }, [userMenuOpen]);
 
   useEffect(() => {
+    const activeBriefing = briefingByDuration[briefingDuration] || null;
+    const isBriefingActive = Boolean(
+      briefingOpen &&
+        !briefingLoading &&
+        !authModalMode &&
+        ttsState.supported &&
+        activeBriefing &&
+        activeBriefing.status === 'completed' &&
+        Boolean(activeBriefing.script)
+    );
+    if (!isBriefingActive) {
+      return undefined;
+    }
+
+    function handleSpaceToggle(event) {
+      if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) {
+        return;
+      }
+      if (event.code !== 'Space' && event.key !== ' ') {
+        return;
+      }
+      const target = event.target;
+      if (target && typeof target.closest === 'function') {
+        const interactiveSelector =
+          'input, textarea, select, button, a, summary, [contenteditable="true"], [role="button"], [role="menuitem"]';
+        if (target.closest(interactiveSelector)) {
+          return;
+        }
+      }
+      if (!ttsPlayerRef.current) {
+        return;
+      }
+      event.preventDefault();
+      if (ttsState.status === 'playing') {
+        ttsPlayerRef.current.pause();
+      } else {
+        ttsPlayerRef.current.play();
+      }
+    }
+
+    window.addEventListener('keydown', handleSpaceToggle);
+    return () => {
+      window.removeEventListener('keydown', handleSpaceToggle);
+    };
+  }, [
+    authModalMode,
+    briefingByDuration,
+    briefingDuration,
+    briefingLoading,
+    briefingOpen,
+    ttsState.status,
+    ttsState.supported,
+  ]);
+
+  useEffect(() => {
+    const player = createTtsBriefingPlayer({
+      onStateChange: (nextState) => setTtsState(nextState),
+    });
+    ttsPlayerRef.current = player;
+
     return () => {
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
@@ -1400,6 +1935,11 @@ function App() {
       if (factCheckAbortRef.current) {
         factCheckAbortRef.current.abort();
       }
+      if (briefingAbortRef.current) {
+        briefingAbortRef.current.abort();
+      }
+      player.destroy();
+      ttsPlayerRef.current = null;
     };
   }, []);
 
@@ -2004,6 +2544,289 @@ function App() {
     }
   }
 
+  async function fetchCachedBriefingForDuration(
+    targetDuration,
+    { tokenOverride = null, userOverride = null } = {}
+  ) {
+    const effectiveToken = tokenOverride || authToken;
+    const effectiveUser = userOverride || currentUser;
+    if (!effectiveToken || !effectiveUser) {
+      return;
+    }
+
+    if (briefingByDuration[targetDuration] && briefingByDuration[targetDuration].status === 'completed') {
+      if (ttsPlayerRef.current) {
+        ttsPlayerRef.current.load(briefingByDuration[targetDuration]);
+      }
+      return;
+    }
+
+    if (briefingAbortRef.current) {
+      briefingAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    briefingAbortRef.current = controller;
+    activeBriefingDurationRef.current = targetDuration;
+    setBriefingLoading(true);
+    setBriefingError(null);
+    setBriefingStatusText('Checking for today’s saved daily briefing...');
+
+    try {
+      const latest = await fetchLatestAudioBriefing({
+        durationType: targetDuration,
+        token: effectiveToken,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) {
+        return;
+      }
+      if (latest && latest.status === 'completed') {
+        setBriefingByDuration((prev) => ({ ...prev, [targetDuration]: latest }));
+        if (ttsPlayerRef.current) {
+          ttsPlayerRef.current.load(latest);
+        }
+      } else if (latest && latest.status === 'pending' && latest.id != null) {
+        await pollPendingBriefing(latest.id, targetDuration, effectiveToken, controller);
+      } else if (latest && latest.status === 'failed') {
+        setBriefingError(latest.error_message || 'Previous briefing generation failed.');
+      }
+    } catch (err) {
+      if (err && (err.name === 'AbortError' || err.status === 404)) {
+        return;
+      }
+      if (err && err.status === 401) {
+        setBriefingError('Session expired. Please log in to access daily briefings.');
+        return;
+      }
+      setBriefingError(err && err.message ? err.message : 'Unable to load daily briefing.');
+    } finally {
+      if (briefingAbortRef.current === controller) {
+        activeBriefingDurationRef.current = null;
+        setBriefingLoading(false);
+        setBriefingStatusText(null);
+      }
+    }
+  }
+
+  async function pollPendingBriefing(briefingId, targetDuration, effectiveToken, controller) {
+    let result = { id: briefingId, status: 'pending' };
+    let attempts = 0;
+    setBriefingStatusText('Writing and preparing your daily news briefing...');
+    while (
+      result &&
+      result.status === 'pending' &&
+      attempts < MAX_ANALYSIS_POLL_ATTEMPTS
+    ) {
+      attempts += 1;
+      await waitWithAbort(ANALYSIS_POLL_INTERVAL_MS, controller.signal);
+      result = await fetchAudioBriefingById({
+        briefingId,
+        token: effectiveToken,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) {
+        return;
+      }
+    }
+
+    if (!result || result.status === 'pending') {
+      setBriefingError('Briefing generation is taking longer than expected. Click Retry.');
+      return;
+    }
+    if (result.status === 'failed') {
+      setBriefingError(result.error_message || 'Failed to generate daily audio briefing.');
+      return;
+    }
+
+    setBriefingByDuration((prev) => ({ ...prev, [targetDuration]: result }));
+    if (ttsPlayerRef.current) {
+      ttsPlayerRef.current.load(result);
+    }
+  }
+
+  async function loadDailyBriefing(
+    targetDuration = briefingDuration,
+    { force = false, tokenOverride = null, userOverride = null } = {}
+  ) {
+    const effectiveToken = tokenOverride || authToken;
+    const effectiveUser = userOverride || currentUser;
+
+    if (!effectiveToken || !effectiveUser) {
+      setBriefingError('Please log in to generate a daily audio briefing.');
+      return;
+    }
+
+    if (!force && activeBriefingDurationRef.current === targetDuration && briefingLoading) {
+      return;
+    }
+
+    if (ttsPlayerRef.current) {
+      ttsPlayerRef.current.stop();
+    }
+
+    if (briefingAbortRef.current) {
+      briefingAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    briefingAbortRef.current = controller;
+    activeBriefingDurationRef.current = targetDuration;
+
+    setBriefingLoading(true);
+    setBriefingError(null);
+    setBriefingStatusText('Selecting today’s top stories & preparing briefing...');
+
+    try {
+      const initial = await generateAudioBriefing({
+        durationType: targetDuration,
+        force,
+        token: effectiveToken,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) {
+        return;
+      }
+      if (!initial || typeof initial.status !== 'string') {
+        return;
+      }
+      if (initial.status === 'pending' && initial.id != null) {
+        await pollPendingBriefing(initial.id, targetDuration, effectiveToken, controller);
+        return;
+      }
+      if (initial.status === 'failed') {
+        setBriefingError(initial.error_message || 'Failed to generate daily audio briefing.');
+        return;
+      }
+
+      setBriefingByDuration((prev) => ({ ...prev, [targetDuration]: initial }));
+      if (ttsPlayerRef.current) {
+        ttsPlayerRef.current.load(initial);
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return;
+      }
+      if (err && err.status === 401) {
+        setBriefingError('Session expired. Please log in to generate a daily briefing.');
+        return;
+      }
+      setBriefingError(
+        err && err.message ? err.message : 'Failed to generate daily audio briefing.'
+      );
+    } finally {
+      if (briefingAbortRef.current === controller) {
+        activeBriefingDurationRef.current = null;
+        setBriefingLoading(false);
+        setBriefingStatusText(null);
+      }
+    }
+  }
+
+  function handleToggleBriefing() {
+    if (briefingOpen) {
+      handleCloseBriefing();
+      return;
+    }
+    setBriefingOpen(true);
+    setBriefingError(null);
+    if (currentUser && authToken) {
+      fetchCachedBriefingForDuration(briefingDuration);
+    }
+  }
+
+  function handleCloseBriefing() {
+    if (briefingAbortRef.current) {
+      briefingAbortRef.current.abort();
+    }
+    if (ttsPlayerRef.current) {
+      ttsPlayerRef.current.stop();
+    }
+    activeBriefingDurationRef.current = null;
+    setBriefingLoading(false);
+    setBriefingStatusText(null);
+    setBriefingError(null);
+    setBriefingOpen(false);
+  }
+
+  function handleSelectBriefingDuration(nextDuration) {
+    if (nextDuration === briefingDuration) {
+      return;
+    }
+    if (ttsPlayerRef.current) {
+      ttsPlayerRef.current.stop();
+    }
+    setBriefingDuration(nextDuration);
+    setBriefingError(null);
+    const cachedBriefing = briefingByDuration[nextDuration];
+    if (cachedBriefing && cachedBriefing.status === 'completed') {
+      if (ttsPlayerRef.current) {
+        ttsPlayerRef.current.load(cachedBriefing);
+      }
+    } else if (currentUser && authToken) {
+      fetchCachedBriefingForDuration(nextDuration);
+    }
+  }
+
+  function handlePlayPauseBriefing() {
+    if (!ttsPlayerRef.current) {
+      return;
+    }
+    if (ttsState.status === 'playing') {
+      ttsPlayerRef.current.pause();
+    } else {
+      ttsPlayerRef.current.play();
+    }
+  }
+
+  function handleRestartBriefing() {
+    if (ttsPlayerRef.current) {
+      ttsPlayerRef.current.restart();
+    }
+  }
+
+  function handleChangeBriefingRate(nextRate) {
+    if (ttsPlayerRef.current) {
+      ttsPlayerRef.current.setRate(nextRate);
+    }
+  }
+
+  function handleChangeBriefingVoice(voiceId) {
+    if (ttsPlayerRef.current) {
+      ttsPlayerRef.current.setVoice(voiceId);
+    }
+  }
+
+  function handleJumpToBriefingStory(storyIndex) {
+    if (ttsPlayerRef.current) {
+      ttsPlayerRef.current.jumpToStory(storyIndex);
+    }
+  }
+
+  function handleSeekBriefing(ratio) {
+    if (ttsPlayerRef.current) {
+      ttsPlayerRef.current.seekToProgress(ratio);
+    }
+  }
+
+  function handleNavigateToBriefingStory(story) {
+    if (!story) {
+      return;
+    }
+    const matchingFeedArticle = articles.find(
+      (a) => getArticleKey(a) === getArticleKey(story)
+    );
+    const targetArticle = matchingFeedArticle || {
+      id: null,
+      title: story.title,
+      link: story.link,
+      published: story.published,
+      content: story.summary || '',
+      img_url: story.img_url || null,
+      source: story.source || null,
+    };
+    // Intentionally keep TTS playback running cleanly if active while opening article analysis!
+    handleSelectArticle(targetArticle);
+  }
+
   function handleSelectArticle(article) {
     const isSameArticle =
       selectedArticle && getArticleKey(selectedArticle) === getArticleKey(article);
@@ -2066,6 +2889,8 @@ function App() {
     setAnalysisByKey({});
     setComparisonByKey({});
     setFactCheckByKey({});
+    setBriefingByDuration({});
+    setBriefingError(null);
     try {
       window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
     } catch (err) {
@@ -2104,9 +2929,16 @@ function App() {
     if (factCheckAbortRef.current) {
       factCheckAbortRef.current.abort();
     }
+    if (briefingAbortRef.current) {
+      briefingAbortRef.current.abort();
+    }
+    if (ttsPlayerRef.current) {
+      ttsPlayerRef.current.stop();
+    }
     activeAnalysisKeyRef.current = null;
     activeComparisonKeyRef.current = null;
     activeFactCheckKeyRef.current = null;
+    activeBriefingDurationRef.current = null;
     setAuthToken('');
     setCurrentUser(null);
     setSelectedArticle(null);
@@ -2122,6 +2954,11 @@ function App() {
     setFactCheckLoading(false);
     setFactCheckStatusText(null);
     setFactCheckError(null);
+    setBriefingByDuration({});
+    setBriefingLoading(false);
+    setBriefingStatusText(null);
+    setBriefingError(null);
+    setBriefingOpen(false);
     setShowApiKeyForm(false);
     setApiKeyInput('');
     setApiKeyStatus(null);
@@ -2312,6 +3149,16 @@ function App() {
           </form>
 
           <div className="topbar-actions">
+            <button
+              type="button"
+              className={`briefing-nav-button ${briefingOpen ? 'is-active' : ''}`}
+              onClick={handleToggleBriefing}
+              aria-pressed={briefingOpen}
+            >
+              <span aria-hidden="true">🎧</span>
+              <span>Daily Briefing</span>
+            </button>
+
             <button
               type="button"
               className="theme-toggle"
@@ -2531,6 +3378,31 @@ function App() {
       </header>
 
       <main className={`main-content ${isSplitOpen ? 'is-split-view' : ''}`}>
+        {briefingOpen && (
+          <DailyBriefingSection
+            briefing={briefingByDuration[briefingDuration] || null}
+            durationType={briefingDuration}
+            loading={briefingLoading}
+            statusText={briefingStatusText}
+            error={briefingError}
+            ttsState={ttsState}
+            isSignedIn={Boolean(currentUser)}
+            selectedArticle={selectedArticle}
+            onSelectDuration={handleSelectBriefingDuration}
+            onGenerate={() => loadDailyBriefing(briefingDuration, { force: false })}
+            onRegenerate={() => loadDailyBriefing(briefingDuration, { force: true })}
+            onPlayPause={handlePlayPauseBriefing}
+            onRestart={handleRestartBriefing}
+            onChangeRate={handleChangeBriefingRate}
+            onChangeVoice={handleChangeBriefingVoice}
+            onSeek={handleSeekBriefing}
+            onJumpToStory={handleJumpToBriefingStory}
+            onNavigateToArticle={handleNavigateToBriefingStory}
+            onClose={handleCloseBriefing}
+            onOpenApiKeySetup={handleOpenApiKeyFlow}
+          />
+        )}
+
         {error && (
           <div className="status-banner status-error" role="alert">
             <span>{error}</span>

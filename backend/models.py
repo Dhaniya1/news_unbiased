@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 from database import Base
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Column, Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 
 
 class Articles(Base):
@@ -103,6 +103,41 @@ class ArticleFactCheck(Base):
     overall_summary = Column(Text, nullable=True)
     coverage_note = Column(Text, nullable=True)
     source_context_mode = Column(String(32), nullable=False, default="rss_snippet")
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+    )
+
+
+class AudioBriefing(Base):
+    __tablename__ = "audio_briefings"
+    __table_args__ = (
+        UniqueConstraint(
+            "briefing_date",
+            "duration_type",
+            name="uq_audio_briefing_date_duration",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    briefing_date = Column(Date, nullable=False, index=True)
+    duration_type = Column(String(16), nullable=False, index=True, default="standard")
+    status = Column(String(32), nullable=False, default="pending")
+    script = Column(Text, nullable=False, default="")
+    segments_json = Column(Text, nullable=False, default="{}")
+    articles_json = Column(Text, nullable=False, default="[]")
+    estimated_duration_seconds = Column(Integer, nullable=False, default=0)
+    source_context_mode = Column(String(32), nullable=False, default="rss_snippet")
+    error_message = Column(Text, nullable=True)
+    model_name = Column(String(64), nullable=True)
+    briefing_version = Column(Integer, nullable=False, default=1)
     created_at = Column(
         DateTime(timezone=True),
         nullable=False,

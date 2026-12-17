@@ -20,6 +20,13 @@ from ai_analyzer import (
     fetch_article_text_for_analysis,
     get_active_gemini_model,
 )
+from audio_briefing_engine import (
+    ALLOWED_DURATION_TYPES,
+    BRIEFING_VERSION,
+    generate_briefing_script,
+    select_briefing_articles,
+    validate_duration_type,
+)
 from comparison_engine import (
     COMPARISON_VERSION,
     compute_compared_urls_hash,
@@ -54,7 +61,14 @@ from image_extractor import (
     is_negatively_cached,
     is_valid_public_image_url,
 )
-from models import ArticleAnalysis, ArticleComparison, ArticleFactCheck, Articles, User
+from models import (
+    ArticleAnalysis,
+    ArticleComparison,
+    ArticleFactCheck,
+    Articles,
+    AudioBriefing,
+    User,
+)
 from rss_cache import InMemoryImageCache, InMemoryRSSCache, canonicalize_article_url
 from schemas import (
     ApiKeyUpdateRequest,
@@ -63,7 +77,9 @@ from schemas import (
     ArticleComparisonResponse,
     ArticleFactCheckResponse,
     ArticleImagesResponse,
+    AudioBriefingResponse,
     AuthResponse,
+    BriefingGenerateRequest,
     LoginRequest,
     SearchResponse,
     SignupRequest,
@@ -157,6 +173,7 @@ async def add_security_headers(request: Request, call_next):
         or request.url.path.endswith("/compare")
         or request.url.path.endswith("/comparison")
         or request.url.path.endswith("/fact-check")
+        or request.url.path.startswith("/briefings/")
     ):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
@@ -2286,3 +2303,411 @@ def get_article_fact_check_status(
         raise HTTPException(status_code=404, detail="Article fact-check not found.")
 
     return _serialize_fact_check(record, cached=(record.status == "completed"))
+
+
+_ensured_briefing_binds: set[int] = set()
+_briefing_table_lock = threading.Lock()
+_active_briefing_jobs: set[tuple[str, str]] = set()
+_briefing_jobs_lock = threading.Lock()
+
+
+def _ensure_briefing_table_once(db: Session) -> None:
+    bind = db.get_bind()
+    bind_id = id(bind)
+    if bind_id in _ensured_briefing_binds:
+        return
+    with _briefing_table_lock:
+        if bind_id in _ensured_briefing_binds:
+            return
+        AudioBriefing.__table__.create(bind=bind, checkfirst=True)
+        _ensured_briefing_binds.add(bind_id)
+
+
+def _serialize_briefing(record: AudioBriefing, cached: bool) -> dict[str, Any]:
+    intro = ""
+    closing = ""
+    segments: list[dict[str, Any]] = []
+    try:
+        parsed_seg = json.loads(record.segments_json or "{}")
+        if isinstance(parsed_seg, dict):
+            intro = str(parsed_seg.get("intro") or "")
+            closing = str(parsed_seg.get("closing") or "")
+            raw_list = parsed_seg.get("segments") or []
+            if isinstance(raw_list, list):
+                segments = raw_list
+        elif isinstance(parsed_seg, list):
+            segments = parsed_seg
+    except json.JSONDecodeError:
+        segments = []
+
+    try:
+        articles = json.loads(record.articles_json or "[]")
+        if not isinstance(articles, list):
+            articles = []
+    except json.JSONDecodeError:
+        articles = []
+
+    b_date = record.briefing_date
+    date_str = b_date.isoformat() if hasattr(b_date, "isoformat") else str(b_date)
+
+    return {
+        "id": record.id,
+        "briefing_date": date_str,
+        "duration_type": record.duration_type or "standard",
+        "status": record.status or "pending",
+        "briefing_version": record.briefing_version or BRIEFING_VERSION,
+        "model_name": record.model_name,
+        "error_message": record.error_message,
+        "estimated_duration_seconds": record.estimated_duration_seconds or 0,
+        "story_count": len(articles),
+        "source_context_mode": record.source_context_mode or "rss_snippet",
+        "script": record.script or "",
+        "intro": intro,
+        "closing": closing,
+        "segments": segments,
+        "articles": articles,
+        "cached": cached,
+        "created_at": record.created_at.isoformat() if record.created_at else None,
+        "updated_at": record.updated_at.isoformat() if record.updated_at else None,
+    }
+
+
+def _is_briefing_pending_fresh(
+    record: AudioBriefing | None, job_key: tuple[str, str]
+) -> bool:
+    if record is None or record.status != "pending":
+        return False
+    if job_key in _active_briefing_jobs:
+        return True
+    updated = record.updated_at
+    if updated is None:
+        return False
+    if updated.tzinfo is None:
+        updated = updated.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - updated).total_seconds() < _PENDING_STALE_SECONDS
+
+
+def _get_homepage_rss_items_for_briefing() -> list[dict[str, Any]]:
+    lookup = _rss_feed_cache.get(_HOMEPAGE_CACHE_KEY)
+    if lookup is not None and lookup.items and not lookup.is_stale:
+        return _overlay_cached_images(lookup.items)
+
+    ok, _, _ = _refresh_rss_feed_sync(
+        _HOMEPAGE_CACHE_KEY, _HOMEPAGE_RSS_URL, enrich_in_background=False
+    )
+    after = _rss_feed_cache.get(_HOMEPAGE_CACHE_KEY)
+    if after is not None and after.items:
+        return _overlay_cached_images(after.items)
+    if lookup is not None and lookup.items:
+        return _overlay_cached_images(lookup.items)
+    if not ok:
+        logger.warning("RSS feed unavailable for daily audio briefing.")
+    return []
+
+
+def _run_audio_briefing_job(
+    session_factory: sessionmaker,
+    briefing_id: int,
+    job_key: tuple[str, str],
+    duration_type: str,
+    user_api_key: str,
+) -> None:
+    """Background worker selecting daily stories and generating an audio briefing script."""
+    try:
+        rss_items = _get_homepage_rss_items_for_briefing()
+        selected_articles = select_briefing_articles(
+            rss_items=rss_items,
+            duration_type=duration_type,
+            hydrate_text=True,
+        )
+        if not selected_articles:
+            raise ValueError(
+                "No eligible news stories are currently available to build a briefing."
+            )
+
+        generated = generate_briefing_script(
+            selected_articles=selected_articles,
+            duration_type=duration_type,
+            api_key=user_api_key,
+            briefing_date_str=job_key[0],
+        )
+
+        now = datetime.now(timezone.utc)
+        model_name = get_active_gemini_model()
+
+        db = session_factory()
+        try:
+            record = (
+                db.query(AudioBriefing)
+                .filter(AudioBriefing.id == briefing_id)
+                .first()
+            )
+            if record is not None:
+                record.status = "completed"
+                record.briefing_version = BRIEFING_VERSION
+                record.model_name = model_name
+                record.error_message = None
+                record.script = generated["script"]
+                record.segments_json = json.dumps(
+                    {
+                        "intro": generated["intro"],
+                        "closing": generated["closing"],
+                        "segments": generated["segments"],
+                    }
+                )
+                record.articles_json = json.dumps(generated["articles"])
+                record.estimated_duration_seconds = generated["estimated_duration_seconds"]
+                record.source_context_mode = generated["source_context_mode"]
+                record.updated_at = now
+                db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+            logger.exception("Database error saving completed briefing id=%s", briefing_id)
+        finally:
+            db.close()
+    except Exception as exc:
+        error_msg = str(exc).strip() or "Failed to generate audio briefing."
+        logger.warning(
+            "Background audio briefing failed for id=%s duration=%s: %s",
+            briefing_id,
+            duration_type,
+            error_msg,
+        )
+        db = session_factory()
+        try:
+            record = (
+                db.query(AudioBriefing)
+                .filter(AudioBriefing.id == briefing_id)
+                .first()
+            )
+            if record is not None:
+                record.status = "failed"
+                record.error_message = error_msg[:500]
+                record.updated_at = datetime.now(timezone.utc)
+                db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+        finally:
+            db.close()
+    finally:
+        with _briefing_jobs_lock:
+            _active_briefing_jobs.discard(job_key)
+
+
+@app.post("/briefings/generate", response_model=AudioBriefingResponse)
+def generate_audio_briefing(
+    payload: BriefingGenerateRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    check_rate_limit("briefings", str(current_user.id), limit=15, window_seconds=60.0)
+    try:
+        duration_type = validate_duration_type(payload.duration_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    today_utc = datetime.now(timezone.utc).date()
+    job_key = (today_utc.isoformat(), duration_type)
+
+    try:
+        _ensure_briefing_table_once(db)
+        existing = (
+            db.query(AudioBriefing)
+            .filter(
+                AudioBriefing.briefing_date == today_utc,
+                AudioBriefing.duration_type == duration_type,
+            )
+            .first()
+        )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error looking up briefing for %s", job_key)
+        raise HTTPException(
+            status_code=500, detail="Database error preparing daily briefing."
+        ) from exc
+
+    if (
+        existing is not None
+        and existing.status == "completed"
+        and (existing.briefing_version or 1) == BRIEFING_VERSION
+        and bool(existing.script)
+        and not payload.force
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content=_serialize_briefing(existing, cached=True),
+        )
+
+    if _is_briefing_pending_fresh(existing, job_key):
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=_serialize_briefing(existing, cached=False),
+        )
+
+    user_api_key = _require_user_api_key(current_user)
+    now = datetime.now(timezone.utc)
+    model_name = get_active_gemini_model()
+
+    with _briefing_jobs_lock:
+        if job_key in _active_briefing_jobs and existing is not None:
+            return JSONResponse(
+                status_code=status.HTTP_202_ACCEPTED,
+                content=_serialize_briefing(existing, cached=False),
+            )
+        try:
+            if existing is None:
+                record = AudioBriefing(
+                    briefing_date=today_utc,
+                    duration_type=duration_type,
+                    status="pending",
+                    script="",
+                    segments_json="{}",
+                    articles_json="[]",
+                    estimated_duration_seconds=0,
+                    source_context_mode="rss_snippet",
+                    error_message=None,
+                    model_name=model_name,
+                    briefing_version=BRIEFING_VERSION,
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(record)
+            else:
+                existing.status = "pending"
+                existing.briefing_version = BRIEFING_VERSION
+                existing.model_name = model_name
+                existing.error_message = None
+                existing.updated_at = now
+                record = existing
+            db.commit()
+            db.refresh(record)
+        except IntegrityError:
+            db.rollback()
+            concurrent = (
+                db.query(AudioBriefing)
+                .filter(
+                    AudioBriefing.briefing_date == today_utc,
+                    AudioBriefing.duration_type == duration_type,
+                )
+                .first()
+            )
+            if concurrent is not None:
+                code = (
+                    status.HTTP_200_OK
+                    if concurrent.status == "completed"
+                    else status.HTTP_202_ACCEPTED
+                )
+                return JSONResponse(
+                    status_code=code,
+                    content=_serialize_briefing(
+                        concurrent, cached=(concurrent.status == "completed")
+                    ),
+                )
+            raise HTTPException(
+                status_code=500, detail="Database error initiating daily briefing."
+            )
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.exception("Database error initiating daily briefing %s", job_key)
+            raise HTTPException(
+                status_code=500, detail="Database error initiating daily briefing."
+            ) from exc
+
+        _active_briefing_jobs.add(job_key)
+
+    session_factory = sessionmaker(
+        bind=db.get_bind(),
+        autoflush=False,
+        autocommit=False,
+        expire_on_commit=False,
+    )
+    background_tasks.add_task(
+        _run_audio_briefing_job,
+        session_factory,
+        record.id,
+        job_key,
+        duration_type,
+        user_api_key,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content=_serialize_briefing(record, cached=False),
+    )
+
+
+@app.get("/briefings/latest", response_model=AudioBriefingResponse)
+def get_latest_audio_briefing(
+    duration_type: Optional[str] = Query(
+        None, description="Optional duration filter: quick, standard, or detailed"
+    ),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _ = current_user
+    normalized_duration: str | None = None
+    if duration_type is not None:
+        cleaned = duration_type.strip().lower()
+        if cleaned not in ALLOWED_DURATION_TYPES:
+            raise HTTPException(
+                status_code=422,
+                detail="Unsupported duration_type. Choose quick, standard, or detailed.",
+            )
+        normalized_duration = cleaned
+
+    try:
+        _ensure_briefing_table_once(db)
+        base_query = db.query(AudioBriefing)
+        if normalized_duration is not None:
+            base_query = base_query.filter(
+                AudioBriefing.duration_type == normalized_duration
+            )
+
+        completed_record = (
+            base_query.filter(AudioBriefing.status == "completed")
+            .order_by(AudioBriefing.briefing_date.desc(), AudioBriefing.id.desc())
+            .first()
+        )
+        record = completed_record or (
+            base_query.order_by(
+                AudioBriefing.briefing_date.desc(), AudioBriefing.id.desc()
+            ).first()
+        )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error loading latest daily briefing")
+        raise HTTPException(
+            status_code=500, detail="Database error while loading daily briefing."
+        ) from exc
+
+    if record is None:
+        raise HTTPException(status_code=404, detail="No audio briefing available.")
+
+    return _serialize_briefing(record, cached=(record.status == "completed"))
+
+
+@app.get("/briefings/{briefing_id}", response_model=AudioBriefingResponse)
+def get_audio_briefing_by_id(
+    briefing_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _ = current_user
+    try:
+        _ensure_briefing_table_once(db)
+        record = (
+            db.query(AudioBriefing)
+            .filter(AudioBriefing.id == briefing_id)
+            .first()
+        )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error loading audio briefing id=%s", briefing_id)
+        raise HTTPException(
+            status_code=500, detail="Database error while loading audio briefing."
+        ) from exc
+
+    if record is None:
+        raise HTTPException(status_code=404, detail="Audio briefing not found.")
+
+    return _serialize_briefing(record, cached=(record.status == "completed"))

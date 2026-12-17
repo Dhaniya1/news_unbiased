@@ -18,6 +18,10 @@ from ai_analyzer import (
     fetch_article_text_for_analysis,
 )
 from auth import create_access_token, encrypt_api_key, reset_rate_limits
+from audio_briefing_engine import (
+    generate_briefing_script,
+    select_briefing_articles,
+)
 from comparison_engine import build_event_search_queries, discover_related_articles
 from dependencies import get_db
 from fact_check_engine import (
@@ -42,11 +46,13 @@ from image_extractor import (
 from main import (
     _HOMEPAGE_CACHE_KEY,
     _active_analysis_jobs,
+    _active_briefing_jobs,
     _active_comparison_jobs,
     _active_fact_check_jobs,
     _build_published_order_by,
     _enrich_rss_images,
     _ensured_analysis_binds,
+    _ensured_briefing_binds,
     _ensured_comparison_binds,
     _ensured_fact_check_binds,
     _extract_image_url,
@@ -58,7 +64,14 @@ from main import (
     _rss_query_cache,
     app,
 )
-from models import ArticleAnalysis, ArticleComparison, ArticleFactCheck, Articles, User
+from models import (
+    ArticleAnalysis,
+    ArticleComparison,
+    ArticleFactCheck,
+    Articles,
+    AudioBriefing,
+    User,
+)
 from sqlalchemy import create_engine
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import OperationalError
@@ -150,9 +163,11 @@ class SearchEndpointTests(unittest.TestCase):
         _rss_image_cache.clear()
         _article_text_cache.clear()
         _active_analysis_jobs.clear()
+        _active_briefing_jobs.clear()
         _active_comparison_jobs.clear()
         _active_fact_check_jobs.clear()
         _ensured_analysis_binds.clear()
+        _ensured_briefing_binds.clear()
         _ensured_comparison_binds.clear()
         _ensured_fact_check_binds.clear()
         _gemini_thread_local.conn = None
@@ -1330,8 +1345,10 @@ class AuthAndApiKeyTests(unittest.TestCase):
         _rss_image_cache.clear()
         _rss_query_cache.clear()
         _active_analysis_jobs.clear()
+        _active_briefing_jobs.clear()
         _active_comparison_jobs.clear()
         _active_fact_check_jobs.clear()
+        _ensured_briefing_binds.clear()
         _ensured_fact_check_binds.clear()
         _gemini_thread_local.conn = None
         reset_rate_limits()
@@ -3564,6 +3581,460 @@ class AuthAndApiKeyTests(unittest.TestCase):
         self.assertEqual(s_recovered, 200)
         self.assertEqual(b_recovered["status"], "completed")
         self.assertEqual(len(b_recovered["claims"]), 2)
+
+    def test_audio_briefing_story_selection_dedup_durations_and_script_generation(self):
+        # 1, 2, 3 & 4. Story selection, duplicate/syndicated filtering, quick/standard/detailed counts, and script generation
+        sample_pool = [
+            {
+                "title": "India GDP accelerates to 7.4% in third quarter on manufacturing surge - Reuters",
+                "link": "https://reuters.example.com/india-gdp",
+                "source": "Reuters",
+                "published": "2026-12-17T10:00:00Z",
+                "content": "India's gross domestic product grew 7.4% year-on-year led by manufacturing output and public infrastructure.",
+                "img_url": "https://cdn.example.com/gdp.jpg",
+            },
+            # Exact canonical URL duplicate with UTM param -> excluded
+            {
+                "title": "India GDP accelerates to 7.4% in third quarter on manufacturing surge - Reuters",
+                "link": "https://reuters.example.com/india-gdp?utm_source=rss",
+                "source": "Reuters",
+                "published": "2026-12-17T10:00:00Z",
+                "content": "Duplicate link with tracking params.",
+                "img_url": None,
+            },
+            # Syndicated copy of same GDP story on another domain -> excluded
+            {
+                "title": "India GDP accelerates to 7.4% in third quarter on manufacturing surge - SyndicatedWire",
+                "link": "https://syndicatedwire.example.com/india-gdp-copy",
+                "source": "SyndicatedWire",
+                "published": "2026-12-17T10:15:00Z",
+                "content": "India's gross domestic product grew 7.4% year-on-year led by manufacturing output and public infrastructure.",
+                "img_url": None,
+            },
+            {
+                "title": "European Union adopts cross-border clean electricity grid pact - BBC",
+                "link": "https://bbc.example.com/eu-grid-pact",
+                "source": "BBC",
+                "published": "2026-12-17T11:00:00Z",
+                "content": "Energy ministers approved an interconnect treaty linking offshore wind capacity across member states.",
+                "img_url": None,
+            },
+            {
+                "title": "Semiconductor equipment alliance announces Osaka research fab - Nikkei",
+                "link": "https://nikkei.example.com/osaka-fab",
+                "source": "Nikkei",
+                "published": "2026-12-17T11:20:00Z",
+                "content": "Chip suppliers will invest $3 billion in next-generation lithography tools in Osaka.",
+                "img_url": None,
+            },
+            {
+                "title": "WHO expands heatwave early-warning alerts across South Asia - AP",
+                "link": "https://ap.example.com/who-heatwave-alerts",
+                "source": "AP",
+                "published": "2026-12-17T11:40:00Z",
+                "content": "Public health agencies launched regional heat forecasting dashboards ahead of summer.",
+                "img_url": None,
+            },
+            {
+                "title": "Antarctic sea-ice survey measures record winter plankton bloom - Nature",
+                "link": "https://nature.example.com/antarctic-plankton",
+                "source": "Nature",
+                "published": "2026-12-17T12:00:00Z",
+                "content": "Oceanographic drifters recorded unexpected biological activity beneath seasonal ice shelves.",
+                "img_url": None,
+            },
+            {
+                "title": "Central banks test instant cross-border settlement corridor - Financial Times",
+                "link": "https://ft.example.com/cross-border-settlement",
+                "source": "Financial Times",
+                "published": "2026-12-17T12:15:00Z",
+                "content": "Four monetary authorities completed live interbank liquidity trials reducing clearing delays.",
+                "img_url": None,
+            },
+            {
+                "title": "Space agency schedules lunar south pole rover telemetry upgrade - SpaceNews",
+                "link": "https://spacenews.example.com/lunar-rover-telemetry",
+                "source": "SpaceNews",
+                "published": "2026-12-17T12:30:00Z",
+                "content": "Engineers validated optical relay links for polar surface missions.",
+                "img_url": None,
+            },
+            {
+                "title": "Global shipping insurers revise Red Sea transit surcharges - Bloomberg",
+                "link": "https://bloomberg.example.com/red-sea-insurers",
+                "source": "Bloomberg",
+                "published": "2026-12-17T12:45:00Z",
+                "content": "Maritime underwriters updated quarterly risk premiums for container vessels.",
+                "img_url": None,
+            },
+        ]
+
+        # SSRF private URL should also be skipped during selection
+        sample_pool.append(
+            {
+                "title": "Internal admin status report - Internal",
+                "link": "http://127.0.0.1:9000/internal",
+                "source": "Internal",
+                "published": "2026-12-17T12:50:00Z",
+                "content": "Private network link should be skipped.",
+            }
+        )
+
+        quick_selected = select_briefing_articles(sample_pool, duration_type="quick", hydrate_text=False)
+        standard_selected = select_briefing_articles(sample_pool, duration_type="standard", hydrate_text=False)
+        detailed_selected = select_briefing_articles(sample_pool, duration_type="detailed", hydrate_text=False)
+
+        self.assertGreaterEqual(len(quick_selected), 3)
+        self.assertLessEqual(len(quick_selected), 4)
+        self.assertEqual(len(standard_selected), 8)
+        self.assertEqual(len(detailed_selected), 8)  # 8 unique non-syndicated, non-SSRF stories exist
+        self.assertFalse(any(s["source"] == "SyndicatedWire" for s in standard_selected))
+        self.assertFalse(any("127.0.0.1" in s["link"] for s in detailed_selected))
+
+        # Invalid duration raises ValueError cleanly
+        with self.assertRaises(ValueError):
+            select_briefing_articles(sample_pool, duration_type="invalid_tier", hydrate_text=False)
+
+        # 4. Script generation produces cohesive intro, segments with transitions, closing, and duration estimate
+        class FakeBriefingGeminiResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, _n=-1):
+                segments = [
+                    {
+                        "story_index": s["story_index"],
+                        "topic": f"Topic {s['story_index']}",
+                        "story_summary": f"Concise factual summary of story {s['story_index']}.",
+                        "spoken_text": (
+                            f"Turning to our next story from {s['source']}. "
+                            f"{s['excerpt']} This marks a notable development for readers tracking the sector."
+                        ),
+                    }
+                    for s in quick_selected
+                ]
+                return json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "finishReason": "STOP",
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "text": json.dumps(
+                                                {
+                                                    "intro": "Good morning! Welcome to your News Unbiased daily briefing.",
+                                                    "segments": segments,
+                                                    "closing": "Thank you for listening to today's News Unbiased briefing.",
+                                                }
+                                            )
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+        with patch("ai_analyzer.urllib.request.urlopen", return_value=FakeBriefingGeminiResp()):
+            script_out = generate_briefing_script(
+                selected_articles=quick_selected,
+                duration_type="quick",
+                api_key="AIzaSyBriefingKey1234567890",
+                briefing_date_str="2026-12-17",
+            )
+
+        self.assertIn("Good morning!", script_out["intro"])
+        self.assertIn("Thank you for listening", script_out["closing"])
+        self.assertEqual(len(script_out["segments"]), len(quick_selected))
+        self.assertEqual(len(script_out["articles"]), len(quick_selected))
+        self.assertGreater(script_out["estimated_duration_seconds"], 20)
+        self.assertIn("Turning to our next story", script_out["script"])
+
+    def test_audio_briefing_api_caching_force_concurrency_empty_feed_and_failures(self):
+        # 5, 6, 7, 8, 9 & 10. API lifecycle, cached reuse across users, force regen, concurrency,
+        # empty RSS feed handling, AI failure & recovery, and invalid duration 422 validation
+        with self.TestingSessionLocal() as db:
+            u1 = User(
+                name="Alice",
+                email="alice-brief@example.com",
+                password_hash="not-used",
+                google_api_key=encrypt_api_key("AIzaSyBriefingUser1Key123"),
+            )
+            u2 = User(
+                name="Bob",
+                email="bob-brief-nokey@example.com",
+                password_hash="not-used",
+                google_api_key=None,
+            )
+            db.add(u1)
+            db.add(u2)
+            db.commit()
+            db.refresh(u1)
+            db.refresh(u2)
+            token1 = create_access_token(u1.id, u1.email)
+            token2 = create_access_token(u2.id, u2.email)
+
+        h1 = [(b"authorization", f"Bearer {token1}".encode("utf-8"))]
+        h2 = [(b"authorization", f"Bearer {token2}".encode("utf-8"))]
+
+        # Unauthenticated -> 401
+        s_unauth, _ = call_asgi_request("GET", "/briefings/latest")
+        self.assertEqual(s_unauth, 401)
+
+        # Invalid duration requests -> 422 on both POST and GET
+        s_bad_post, _ = call_asgi_request(
+            "POST",
+            "/briefings/generate",
+            body={"duration_type": "marathon", "force": False},
+            headers=h1,
+        )
+        self.assertEqual(s_bad_post, 422)
+
+        s_bad_get, _ = call_asgi_request(
+            "GET",
+            "/briefings/latest",
+            params={"duration_type": "marathon"},
+            headers=h1,
+        )
+        self.assertEqual(s_bad_get, 422)
+
+        # Not found before any briefings exist -> 404
+        s_none, _ = call_asgi_request("GET", "/briefings/latest", headers=h1)
+        self.assertEqual(s_none, 404)
+        s_id_none, _ = call_asgi_request("GET", "/briefings/999999", headers=h1)
+        self.assertEqual(s_id_none, 404)
+
+        # Uncached request from user without API key -> 403
+        s_nokey, _ = call_asgi_request(
+            "POST",
+            "/briefings/generate",
+            body={"duration_type": "quick", "force": False},
+            headers=h2,
+        )
+        self.assertEqual(s_nokey, 403)
+
+        # 8. Empty news feed -> marks briefing failed gracefully and cleans up active job tracking
+        with patch("main.feedparser.parse", return_value=SimpleNamespace(entries=[], bozo=0)):
+            s_empty, b_empty = call_asgi_request(
+                "POST",
+                "/briefings/generate",
+                body={"duration_type": "quick", "force": False},
+                headers=h1,
+            )
+        self.assertEqual(s_empty, 202)
+        empty_id = b_empty["id"]
+        self.assertEqual(len(_active_briefing_jobs), 0)
+
+        s_empty_res, b_empty_res = call_asgi_request("GET", f"/briefings/{empty_id}", headers=h1)
+        self.assertEqual(s_empty_res, 200)
+        self.assertEqual(b_empty_res["status"], "failed")
+        self.assertIn("No eligible news stories", b_empty_res["error_message"])
+
+        # Populate homepage RSS cache with valid stories
+        rss_items = [
+            {
+                "title": "Parliament passes clean tech budget - Reuters",
+                "link": "https://reuters.example.com/clean-tech-budget",
+                "source": "Reuters",
+                "published": "2026-12-17T09:00:00Z",
+                "content": "Lawmakers approved new grid storage tax credits on Thursday.",
+                "img_url": "https://cdn.example.com/grid.jpg",
+            },
+            {
+                "title": "Central bank holds inflation forecast steady - BBC",
+                "link": "https://bbc.example.com/inflation-forecast",
+                "source": "BBC",
+                "published": "2026-12-17T10:00:00Z",
+                "content": "Monetary policymakers kept the full-year CPI outlook unchanged at 4.1%.",
+                "img_url": None,
+            },
+            {
+                "title": "Pacific nations finalize fisheries treaty - AP",
+                "link": "https://ap.example.com/fisheries-treaty",
+                "source": "AP",
+                "published": "2026-12-17T11:00:00Z",
+                "content": "Coastal delegates signed regional quota enforcement rules in Fiji.",
+                "img_url": None,
+            },
+        ]
+        _rss_feed_cache.set_items(_HOMEPAGE_CACHE_KEY, rss_items)
+
+        gemini_calls = {"count": 0}
+
+        class FakeBriefingResp:
+            def __init__(self, version_tag: str):
+                self._tag = version_tag
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, _n=-1):
+                return json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "finishReason": "STOP",
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "text": json.dumps(
+                                                {
+                                                    "intro": f"Good morning ({self._tag})! Here is your News Unbiased daily briefing.",
+                                                    "segments": [
+                                                        {
+                                                            "story_index": 1,
+                                                            "topic": "Economy",
+                                                            "story_summary": "Lawmakers backed grid storage tax credits.",
+                                                            "spoken_text": f"First ({self._tag}), lawmakers approved grid storage tax credits.",
+                                                        },
+                                                        {
+                                                            "story_index": 2,
+                                                            "topic": "Markets",
+                                                            "story_summary": "CPI outlook remains 4.1%.",
+                                                            "spoken_text": "Meanwhile, policymakers kept the inflation forecast steady at 4.1 percent.",
+                                                        },
+                                                        {
+                                                            "story_index": 3,
+                                                            "topic": "World",
+                                                            "story_summary": "Pacific fisheries quota rules signed.",
+                                                            "spoken_text": "Finally, Pacific delegates signed regional fisheries enforcement rules.",
+                                                        },
+                                                    ],
+                                                    "closing": "That is today's briefing. Tap any story below to read further.",
+                                                }
+                                            )
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+        def fake_gemini_briefing(_req, timeout=None):
+            gemini_calls["count"] += 1
+            return FakeBriefingResp(f"v{gemini_calls['count']}")
+
+        def fake_fetch_text(url, title, content):
+            return (f"{title}. {content}", "rss_snippet")
+
+        with (
+            patch("audio_briefing_engine.fetch_article_text_for_analysis", side_effect=fake_fetch_text),
+            patch("ai_analyzer.urllib.request.urlopen", side_effect=fake_gemini_briefing),
+        ):
+            s_gen, b_gen = call_asgi_request(
+                "POST",
+                "/briefings/generate",
+                body={"duration_type": "quick", "force": False},
+                headers=h1,
+            )
+
+        self.assertEqual(s_gen, 202)
+        briefing_id = b_gen["id"]
+        self.assertEqual(briefing_id, empty_id)  # Reuses same daily slot cleanly
+        self.assertEqual(gemini_calls["count"], 1)
+
+        # RSS items were NOT saved into the main Articles table
+        with self.TestingSessionLocal() as db:
+            self.assertEqual(db.query(Articles).count(), 0)
+
+        # Retrieve completed briefing
+        s_latest, b_latest = call_asgi_request(
+            "GET",
+            "/briefings/latest",
+            params={"duration_type": "quick"},
+            headers=h1,
+        )
+        self.assertEqual(s_latest, 200)
+        self.assertEqual(b_latest["status"], "completed")
+        self.assertIn("Good morning (v1)", b_latest["script"])
+        self.assertEqual(b_latest["story_count"], 3)
+
+        # 5. Cached reuse: even Bob (no API key) gets 200 cached=True without calling Gemini again!
+        s_cached, b_cached = call_asgi_request(
+            "POST",
+            "/briefings/generate",
+            body={"duration_type": "quick", "force": False},
+            headers=h2,
+        )
+        self.assertEqual(s_cached, 200)
+        self.assertTrue(b_cached["cached"])
+        self.assertEqual(gemini_calls["count"], 1)
+
+        # 7. Concurrent generation prevention while job is active & pending
+        today_iso = b_latest["briefing_date"]
+        job_key = (today_iso, "quick")
+        with self.TestingSessionLocal() as db:
+            row = db.query(AudioBriefing).filter(AudioBriefing.id == briefing_id).one()
+            row.status = "pending"
+            db.commit()
+        _active_briefing_jobs.add(job_key)
+        try:
+            with patch("main.BackgroundTasks.add_task") as mock_bg:
+                s_dedup, b_dedup = call_asgi_request(
+                    "POST",
+                    "/briefings/generate",
+                    body={"duration_type": "quick", "force": False},
+                    headers=h1,
+                )
+            self.assertEqual(s_dedup, 202)
+            self.assertEqual(b_dedup["status"], "pending")
+            mock_bg.assert_not_called()
+        finally:
+            _active_briefing_jobs.discard(job_key)
+            with self.TestingSessionLocal() as db:
+                row = db.query(AudioBriefing).filter(AudioBriefing.id == briefing_id).one()
+                row.status = "completed"
+                db.commit()
+
+        # 6. Forced regeneration bypasses completed cache and updates script
+        with (
+            patch("audio_briefing_engine.fetch_article_text_for_analysis", side_effect=fake_fetch_text),
+            patch("ai_analyzer.urllib.request.urlopen", side_effect=fake_gemini_briefing),
+        ):
+            s_force, _ = call_asgi_request(
+                "POST",
+                "/briefings/generate",
+                body={"duration_type": "quick", "force": True},
+                headers=h1,
+            )
+        self.assertEqual(s_force, 202)
+        self.assertEqual(gemini_calls["count"], 2)
+
+        s_regen, b_regen = call_asgi_request("GET", f"/briefings/{briefing_id}", headers=h1)
+        self.assertEqual(s_regen, 200)
+        self.assertIn("Good morning (v2)", b_regen["script"])
+
+        # 9. AI generation failure marks failed, cleans job tracking, and allows subsequent recovery
+        with (
+            patch("audio_briefing_engine.fetch_article_text_for_analysis", side_effect=fake_fetch_text),
+            patch("ai_analyzer.urllib.request.urlopen", side_effect=RuntimeError("Gemini outage")),
+        ):
+            s_fail_start, _ = call_asgi_request(
+                "POST",
+                "/briefings/generate",
+                body={"duration_type": "standard", "force": False},
+                headers=h1,
+            )
+        self.assertEqual(s_fail_start, 202)
+        self.assertEqual(len(_active_briefing_jobs), 0)
+
+        s_fail_get, b_fail_get = call_asgi_request(
+            "GET",
+            "/briefings/latest",
+            params={"duration_type": "standard"},
+            headers=h1,
+        )
+        self.assertEqual(s_fail_get, 200)
+        self.assertEqual(b_fail_get["status"], "failed")
+        self.assertIn("Failed to contact Gemini API", b_fail_get["error_message"])
 
 
 if __name__ == "__main__":

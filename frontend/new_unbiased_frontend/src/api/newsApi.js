@@ -239,6 +239,61 @@ export async function fetchArticleFactCheck({
   );
 }
 
+export async function generateAudioBriefing({
+  durationType = 'standard',
+  force = false,
+  token = null,
+  signal,
+} = {}) {
+  const headers = token
+    ? {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      }
+    : { 'Content-Type': 'application/json' };
+  return requestJson(`${API_BASE_URL}/briefings/generate`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      duration_type: durationType,
+      force: Boolean(force),
+    }),
+    signal,
+  });
+}
+
+export async function fetchLatestAudioBriefing({
+  durationType = null,
+  token = null,
+  signal,
+} = {}) {
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  const query = durationType
+    ? `?duration_type=${encodeURIComponent(durationType)}`
+    : '';
+  return requestJson(`${API_BASE_URL}/briefings/latest${query}`, {
+    method: 'GET',
+    headers,
+    signal,
+  });
+}
+
+export async function fetchAudioBriefingById({
+  briefingId,
+  token = null,
+  signal,
+} = {}) {
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  return requestJson(
+    `${API_BASE_URL}/briefings/${encodeURIComponent(briefingId)}`,
+    {
+      method: 'GET',
+      headers,
+      signal,
+    }
+  );
+}
+
 export async function fetchArticleImages({ ids = [], links = [], signal } = {}) {
   const cleanIds = Array.isArray(ids) ? ids.filter((id) => id != null) : [];
   const cleanLinks = Array.isArray(links)
