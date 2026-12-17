@@ -24,6 +24,7 @@ function formatApiErrorDetail(detail) {
 
 async function requestJson(url, options) {
   const response = await fetch(url, {
+    credentials: 'omit',
     ...options,
     headers: {
       Accept: 'application/json',

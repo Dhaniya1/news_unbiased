@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import socket
+import threading
 import time
 from typing import Any
 import urllib.error
@@ -38,6 +39,40 @@ _GNEWS_ATTR_SG_RE = re.compile(r'data-n-a-sg=["\']([^"\']+)["\']')
 # unreachable or image-less pages on repeated pagination/searches.
 _negative_cache: dict[str, float] = {}
 _resolved_url_cache: dict[str, str] = {}
+_fetched_html_cache: dict[str, tuple[float, str]] = {}
+_FETCHED_HTML_CACHE_TTL_SECONDS = 600.0
+_FETCHED_HTML_CACHE_MAX_SIZE = 100
+_cache_lock = threading.Lock()
+
+
+def get_cached_fetched_html(article_url: str | None) -> str | None:
+    """Return recently downloaded publisher HTML for an article URL if still fresh."""
+    if not article_url:
+        return None
+    now = time.monotonic()
+    with _cache_lock:
+        entry = _fetched_html_cache.get(article_url)
+        if entry is None:
+            return None
+        expires_at, html_text = entry
+        if now >= expires_at:
+            _fetched_html_cache.pop(article_url, None)
+            return None
+        return html_text
+
+
+def _store_fetched_html(article_url: str, html_text: str) -> None:
+    if not article_url or not html_text:
+        return
+    with _cache_lock:
+        if len(_fetched_html_cache) >= _FETCHED_HTML_CACHE_MAX_SIZE:
+            oldest = next(iter(_fetched_html_cache), None)
+            if oldest is not None:
+                _fetched_html_cache.pop(oldest, None)
+        _fetched_html_cache[article_url] = (
+            time.monotonic() + _FETCHED_HTML_CACHE_TTL_SECONDS,
+            html_text,
+        )
 
 
 class _MetadataImageParser(HTMLParser):
@@ -139,6 +174,10 @@ def is_valid_public_image_url(url: str | None) -> bool:
         )
         return False
 
+    if parsed.username or parsed.password:
+        logger.warning("Rejected image URL %r: embedded userinfo not allowed", cleaned)
+        return False
+
     hostname = parsed.hostname
     if not hostname or _is_disallowed_hostname(hostname):
         logger.warning("Rejected image URL %r: disallowed hostname %r", cleaned, hostname)
@@ -162,6 +201,9 @@ def is_safe_fetch_url(url: str | None) -> bool:
     parsed = urlparse(url.strip())
     hostname = parsed.hostname
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if port not in (80, 443):
+        logger.warning("Blocked fetch URL %r: disallowed port %s", url, port)
+        return False
 
     try:
         ip_obj = ipaddress.ip_address(hostname)
@@ -203,10 +245,11 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Validate every redirect hop against SSRF rules before following."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        logger.info("Redirect hop (%s) %s -> %s", code, req.full_url, newurl)
-        if not is_safe_fetch_url(newurl):
-            logger.warning("Blocked unsafe redirect target: %s", newurl)
-            raise urllib.error.URLError(f"Blocked unsafe redirect target: {newurl}")
+        resolved_target = urljoin(req.full_url, newurl)
+        logger.info("Redirect hop (%s) %s -> %s", code, req.full_url, resolved_target)
+        if not is_safe_fetch_url(resolved_target):
+            logger.warning("Blocked unsafe redirect target: %s", resolved_target)
+            raise urllib.error.URLError(f"Blocked unsafe redirect target: {resolved_target}")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -328,22 +371,24 @@ def extract_metadata_image_from_html(html_text: str, base_url: str) -> str | Non
 
 
 def _is_negatively_cached(url: str) -> bool:
-    expires_at = _negative_cache.get(url)
-    if expires_at is None:
-        return False
-    if time.monotonic() >= expires_at:
-        _negative_cache.pop(url, None)
-        return False
-    return True
+    with _cache_lock:
+        expires_at = _negative_cache.get(url)
+        if expires_at is None:
+            return False
+        if time.monotonic() >= expires_at:
+            _negative_cache.pop(url, None)
+            return False
+        return True
 
 
 def _mark_negative_cache(url: str) -> None:
-    if len(_negative_cache) >= _NEGATIVE_CACHE_MAX_SIZE:
-        # Evict oldest insertion
-        oldest_key = next(iter(_negative_cache), None)
-        if oldest_key is not None:
-            _negative_cache.pop(oldest_key, None)
-    _negative_cache[url] = time.monotonic() + _NEGATIVE_CACHE_TTL_SECONDS
+    with _cache_lock:
+        if len(_negative_cache) >= _NEGATIVE_CACHE_MAX_SIZE:
+            # Evict oldest insertion
+            oldest_key = next(iter(_negative_cache), None)
+            if oldest_key is not None:
+                _negative_cache.pop(oldest_key, None)
+        _negative_cache[url] = time.monotonic() + _NEGATIVE_CACHE_TTL_SECONDS
 
 
 def is_google_news_article_url(url: str | None) -> bool:
@@ -396,14 +441,16 @@ def resolve_google_news_url(
     article_url: str, timeout: float = _GNEWS_RESOLVE_TIMEOUT_SECONDS
 ) -> str | None:
     """Resolve a Google News RSS wrapper link to the original publisher URL."""
-    cached = _resolved_url_cache.get(article_url)
+    with _cache_lock:
+        cached = _resolved_url_cache.get(article_url)
     if cached:
         return cached
 
     legacy_url = _decode_legacy_google_news_url(article_url)
     if legacy_url:
         logger.info("Resolved legacy Google News URL %s -> %s", article_url, legacy_url)
-        _resolved_url_cache[article_url] = legacy_url
+        with _cache_lock:
+            _resolved_url_cache[article_url] = legacy_url
         return legacy_url
 
     if not is_safe_fetch_url(article_url):
@@ -541,11 +588,12 @@ def resolve_google_news_url(
 
         if isinstance(resolved_url, str) and is_safe_fetch_url(resolved_url):
             logger.info("Resolved Google News URL %s -> %s", article_url, resolved_url)
-            if len(_resolved_url_cache) >= _NEGATIVE_CACHE_MAX_SIZE:
-                oldest = next(iter(_resolved_url_cache), None)
-                if oldest is not None:
-                    _resolved_url_cache.pop(oldest, None)
-            _resolved_url_cache[article_url] = resolved_url
+            with _cache_lock:
+                if len(_resolved_url_cache) >= _NEGATIVE_CACHE_MAX_SIZE:
+                    oldest = next(iter(_resolved_url_cache), None)
+                    if oldest is not None:
+                        _resolved_url_cache.pop(oldest, None)
+                _resolved_url_cache[article_url] = resolved_url
             return resolved_url
 
         logger.warning(
@@ -624,6 +672,7 @@ def fetch_opengraph_image(
                 charset = response.headers.get_content_charset() or "utf-8"
             html_text = raw_bytes.decode(charset, errors="replace")
             logger.info("Read %d bytes of HTML from %s", len(raw_bytes), final_url)
+            _store_fetched_html(article_url, html_text)
     except urllib.error.HTTPError as exc:
         logger.warning(
             "OG fetch HTTPError status=%s reason=%r for url=%s",

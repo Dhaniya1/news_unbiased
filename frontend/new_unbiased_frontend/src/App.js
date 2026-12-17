@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   analyzeArticle,
   deleteGoogleApiKey,
@@ -23,7 +23,7 @@ const SUGGESTED_TOPICS = [
   'World Politics',
   'Artificial Intelligence',
 ];
-const IMAGE_POLL_DELAYS_MS = [2200, 5000];
+const IMAGE_POLL_DELAYS_MS = [2000, 4500, 7500, 11000];
 
 function getInitialTheme() {
   try {
@@ -94,7 +94,11 @@ function isSafeHttpUrl(url) {
   }
   try {
     const parsed = new URL(url);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      !parsed.username &&
+      !parsed.password
+    );
   } catch (err) {
     return false;
   }
@@ -260,6 +264,7 @@ function AuthModal({
               <input
                 id="auth-name"
                 type="text"
+                autoComplete="name"
                 placeholder="Your name (optional)"
                 value={name}
                 onChange={(event) => setName(event.target.value)}
@@ -272,6 +277,7 @@ function AuthModal({
             <input
               id="auth-email"
               type="email"
+              autoComplete="email"
               placeholder="you@example.com"
               value={email}
               onChange={(event) => setEmail(event.target.value)}
@@ -283,6 +289,7 @@ function AuthModal({
             <input
               id="auth-password"
               type="password"
+              autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
               placeholder={
                 mode === 'signup' ? 'At least 8 characters' : 'Enter your password'
               }
@@ -306,17 +313,28 @@ function AuthModal({
   );
 }
 
-function ArticleCard({ article, index, isSelected, onSelect }) {
+function ArticleCard({ article, isSelected, searchRevision, onSelect }) {
   const [imgFailed, setImgFailed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
+  const imgRef = useRef(null);
   const source = extractArticleSource(article.title, article.link);
   const imageUrl = extractArticleImage(article);
   const showImage = Boolean(imageUrl && !imgFailed);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setImgFailed(false);
+    const imgEl = imgRef.current;
+    if (imageUrl && imgEl && imgEl.complete) {
+      if (imgEl.naturalWidth > 0) {
+        setImgLoaded(true);
+      } else {
+        setImgLoaded(false);
+        setImgFailed(true);
+      }
+      return;
+    }
     setImgLoaded(false);
-  }, [imageUrl]);
+  }, [imageUrl, searchRevision]);
 
   return (
     <li className="article-grid-item">
@@ -331,13 +349,19 @@ function ArticleCard({ article, index, isSelected, onSelect }) {
             <>
               {!imgLoaded && <div className="article-image-shimmer" aria-hidden="true" />}
               <img
+                key={imageUrl}
+                ref={imgRef}
                 className={`article-image ${imgLoaded ? 'is-loaded' : 'is-loading'}`}
                 src={imageUrl}
                 alt={article.title || 'Article image'}
-                loading={index < 6 ? 'eager' : 'lazy'}
+                loading="eager"
                 decoding="async"
+                referrerPolicy="no-referrer"
                 onLoad={() => setImgLoaded(true)}
-                onError={() => setImgFailed(true)}
+                onError={() => {
+                  setImgLoaded(false);
+                  setImgFailed(true);
+                }}
               />
             </>
           ) : (
@@ -380,9 +404,13 @@ function ArticleAnalysisPanel({
 }) {
   const [imgFailed, setImgFailed] = useState(false);
 
+  const source = extractArticleSource(article.title, article.link);
+  const imageUrl = extractArticleImage(article);
+  const showImage = Boolean(imageUrl && !imgFailed);
+
   useEffect(() => {
     setImgFailed(false);
-  }, [article]);
+  }, [article, imageUrl]);
 
   useEffect(() => {
     function handleKeyDown(event) {
@@ -393,10 +421,6 @@ function ArticleAnalysisPanel({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [onClose]);
-
-  const source = extractArticleSource(article.title, article.link);
-  const imageUrl = extractArticleImage(article);
-  const showImage = Boolean(imageUrl && !imgFailed);
   const validLink = isSafeHttpUrl(article.link);
 
   const leaningScore =
@@ -435,9 +459,11 @@ function ArticleAnalysisPanel({
       {showImage && (
         <div className="pane-media">
           <img
+            key={imageUrl}
             className="pane-image"
             src={imageUrl}
             alt={article.title || 'Article image'}
+            referrerPolicy="no-referrer"
             onError={() => setImgFailed(true)}
           />
         </div>
@@ -604,6 +630,7 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [hasSearched, setHasSearched] = useState(false);
+  const [searchRevision, setSearchRevision] = useState(0);
 
   const [selectedArticle, setSelectedArticle] = useState(null);
   const [analysisById, setAnalysisById] = useState({});
@@ -749,7 +776,7 @@ function App() {
       controller.abort();
       timers.forEach((timerId) => clearTimeout(timerId));
     };
-  }, [missingImageIdsKey]);
+  }, [missingImageIdsKey, searchRevision]);
 
   async function runSearch(searchQuery, nextSkip) {
     if (abortControllerRef.current) {
@@ -785,6 +812,7 @@ function App() {
       );
       setSkip(typeof data.skip === 'number' ? data.skip : nextSkip);
       setHasSearched(true);
+      setSearchRevision((prev) => prev + 1);
     } catch (err) {
       if (err && err.name === 'AbortError') {
         return;
@@ -859,6 +887,11 @@ function App() {
       setAnalysisById((prev) => ({ ...prev, [article.id]: result }));
     } catch (err) {
       if (err && err.name === 'AbortError') {
+        return;
+      }
+      if (err && err.status === 401) {
+        handleLogout();
+        setAnalysisError('Your session expired. Please log in again.');
         return;
       }
       setAnalysisError(
@@ -983,6 +1016,10 @@ function App() {
         });
       }
     } catch (err) {
+      if (err && err.status === 401) {
+        handleLogout();
+        return;
+      }
       setApiKeyError(err && err.message ? err.message : 'Failed to save API key.');
     } finally {
       setApiKeySaving(false);
@@ -1009,6 +1046,10 @@ function App() {
         );
       }
     } catch (err) {
+      if (err && err.status === 401) {
+        handleLogout();
+        return;
+      }
       setApiKeyError(err && err.message ? err.message : 'Failed to remove API key.');
     } finally {
       setApiKeySaving(false);
@@ -1214,6 +1255,8 @@ function App() {
                           <input
                             id="google-api-key-input"
                             type="password"
+                            autoComplete="off"
+                            spellCheck={false}
                             placeholder="AIza..."
                             value={apiKeyInput}
                             onChange={(event) => setApiKeyInput(event.target.value)}
@@ -1365,14 +1408,14 @@ function App() {
               </div>
 
               <ul className="article-grid">
-                {articles.map((article, index) => (
+                {articles.map((article) => (
                   <ArticleCard
-                    key={article.id || article.link}
+                    key={article.id ?? article.link}
                     article={article}
-                    index={index}
                     isSelected={Boolean(
                       selectedArticle && selectedArticle.id === article.id
                     )}
+                    searchRevision={searchRevision}
                     onSelect={handleSelectArticle}
                   />
                 ))}

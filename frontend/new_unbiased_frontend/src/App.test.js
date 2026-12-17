@@ -572,4 +572,244 @@ describe('News Unbiased search integration', () => {
     ).toBeInTheDocument();
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
+
+  test('blocks unsafe credential URLs and clears session on 401 expiration', async () => {
+    window.localStorage.setItem('news_unbiased_token', 'expiring-jwt');
+
+    jest
+      .spyOn(global, 'fetch')
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          id: 12,
+          name: 'Sam',
+          email: 'sam@example.com',
+          has_google_api_key: true,
+          google_api_key_hint: '••••0000',
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          query: 'India',
+          new_articles_saved: 1,
+          total_articles: 1,
+          skip: 0,
+          limit: 15,
+          articles: [
+            {
+              id: 95,
+              title: 'Suspicious Link Story',
+              link: 'https://user:pass@evil.example.com/phish',
+              published: '2026-12-16T08:00:00Z',
+              content: '<img src="javascript:alert(1)" />',
+              img_url: 'https://user:pass@evil.example.com/img.png',
+            },
+          ],
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        json: async () => ({ detail: 'Token has expired.' }),
+      });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Account menu' })).toHaveClass(
+        'is-signed-in'
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'India' }));
+    await waitFor(() => {
+      expect(screen.getByText('Suspicious Link Story')).toBeInTheDocument();
+    });
+
+    expect(
+      screen.queryByRole('img', { name: 'Suspicious Link Story' })
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole('button', { name: /Suspicious Link Story/i })
+    );
+
+    await waitFor(() => {
+      expect(window.localStorage.getItem('news_unbiased_token')).toBeNull();
+    });
+    expect(screen.queryByRole('link', { name: /visit article/i })).not.toBeInTheDocument();
+  });
+
+  test('polls beyond 5s for slow backfill and resets transient image failure on fresh search', async () => {
+    jest.useFakeTimers();
+
+    const fetchSpy = jest
+      .spyOn(global, 'fetch')
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          query: 'Climate',
+          new_articles_saved: 1,
+          total_articles: 1,
+          skip: 0,
+          limit: 15,
+          articles: [
+            {
+              id: 78,
+              title: 'Solar Microgrid Expansion',
+              link: 'https://example.com/78',
+              published: '2026-12-16T08:00:00Z',
+              content: 'Summary',
+              img_url: null,
+            },
+          ],
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ images: {} }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ images: {} }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          images: { 78: 'https://cdn.example.com/78.jpg' },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          query: 'Climate',
+          new_articles_saved: 0,
+          total_articles: 1,
+          skip: 0,
+          limit: 15,
+          articles: [
+            {
+              id: 78,
+              title: 'Solar Microgrid Expansion',
+              link: 'https://example.com/78',
+              published: '2026-12-16T08:00:00Z',
+              content: 'Summary',
+              img_url: 'https://cdn.example.com/78.jpg',
+            },
+          ],
+        }),
+      });
+
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Climate' }));
+    await waitFor(() => {
+      expect(screen.getByText('Solar Microgrid Expansion')).toBeInTheDocument();
+    });
+
+    jest.advanceTimersByTime(4600);
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+    });
+    expect(
+      screen.queryByRole('img', { name: 'Solar Microgrid Expansion' })
+    ).not.toBeInTheDocument();
+
+    jest.advanceTimersByTime(3000);
+    await waitFor(() => {
+      expect(
+        screen.getByRole('img', { name: 'Solar Microgrid Expansion' })
+      ).toHaveAttribute('src', 'https://cdn.example.com/78.jpg');
+    });
+
+    // Simulate a transient browser image load failure on the card
+    fireEvent.error(
+      screen.getByRole('img', { name: 'Solar Microgrid Expansion' })
+    );
+    expect(
+      screen.queryByRole('img', { name: 'Solar Microgrid Expansion' })
+    ).not.toBeInTheDocument();
+
+    // Fresh search for the same article should clear imgFailed and retry rendering
+    fireEvent.click(screen.getByRole('button', { name: 'Climate' }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole('img', { name: 'Solar Microgrid Expansion' })
+      ).toHaveAttribute('src', 'https://cdn.example.com/78.jpg');
+    });
+
+    jest.useRealTimers();
+  });
+
+  test('renders already-cached complete images immediately without staying hidden', async () => {
+    const completeDescriptor = Object.getOwnPropertyDescriptor(
+      HTMLImageElement.prototype,
+      'complete'
+    );
+    const widthDescriptor = Object.getOwnPropertyDescriptor(
+      HTMLImageElement.prototype,
+      'naturalWidth'
+    );
+
+    Object.defineProperty(HTMLImageElement.prototype, 'complete', {
+      configurable: true,
+      get: () => true,
+    });
+    Object.defineProperty(HTMLImageElement.prototype, 'naturalWidth', {
+      configurable: true,
+      get: () => 320,
+    });
+
+    try {
+      jest.spyOn(global, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          query: 'India',
+          new_articles_saved: 0,
+          total_articles: 1,
+          skip: 0,
+          limit: 15,
+          articles: [
+            {
+              id: 81,
+              title: 'Cached Photo Headline',
+              link: 'https://example.com/81',
+              published: '2026-12-16T08:00:00Z',
+              content: 'Summary',
+              img_url: 'https://cdn.example.com/81.jpg',
+            },
+          ],
+        }),
+      });
+
+      render(<App />);
+      fireEvent.click(screen.getByRole('button', { name: 'India' }));
+
+      await waitFor(() => {
+        const img = screen.getByRole('img', { name: 'Cached Photo Headline' });
+        expect(img).toHaveClass('is-loaded');
+        expect(img).toHaveAttribute('loading', 'eager');
+      });
+    } finally {
+      if (completeDescriptor) {
+        Object.defineProperty(
+          HTMLImageElement.prototype,
+          'complete',
+          completeDescriptor
+        );
+      } else {
+        delete HTMLImageElement.prototype.complete;
+      }
+      if (widthDescriptor) {
+        Object.defineProperty(
+          HTMLImageElement.prototype,
+          'naturalWidth',
+          widthDescriptor
+        );
+      } else {
+        delete HTMLImageElement.prototype.naturalWidth;
+      }
+    }
+  });
 });

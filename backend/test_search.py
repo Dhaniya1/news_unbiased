@@ -6,12 +6,16 @@ import socket
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from io import BytesIO
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 
-from auth import create_access_token
+from ai_analyzer import _article_text_cache, _gemini_thread_local
+from auth import create_access_token, reset_rate_limits
 from dependencies import get_db
 from image_extractor import (
     _decode_legacy_google_news_url,
+    _fetched_html_cache,
     _negative_cache,
     _resolved_url_cache,
     extract_metadata_image_from_html,
@@ -22,6 +26,7 @@ from image_extractor import (
     resolve_google_news_url,
 )
 from main import (
+    _backfill_missing_images,
     _build_published_order_by,
     _extract_image_url,
     _normalize_published_date,
@@ -36,14 +41,14 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 
-def call_asgi_request(
+def call_asgi_request_full(
     method: str,
     path: str,
     params: dict | None = None,
     body: dict | None = None,
     headers: list[tuple[bytes, bytes]] | None = None,
-) -> tuple[int, dict]:
-    """Invoke the FastAPI ASGI app directly without httpx."""
+) -> tuple[int, dict, dict[str, str]]:
+    """Invoke the FastAPI ASGI app and return (status, json_body, headers)."""
     query_string = urlencode(params or {}).encode("utf-8")
     raw_body = json.dumps(body).encode("utf-8") if body is not None else b""
     req_headers: list[tuple[bytes, bytes]] = [(b"host", b"testserver")]
@@ -83,10 +88,28 @@ def call_asgi_request(
     asyncio.run(app(scope, receive, send))
 
     start_msg = next(m for m in messages if m["type"] == "http.response.start")
+    resp_headers = {
+        k.decode("latin1").lower(): v.decode("latin1")
+        for k, v in start_msg.get("headers", [])
+    }
     resp_body = b"".join(
         m.get("body", b"") for m in messages if m["type"] == "http.response.body"
     )
-    return start_msg["status"], json.loads(resp_body.decode("utf-8"))
+    return start_msg["status"], json.loads(resp_body.decode("utf-8")), resp_headers
+
+
+def call_asgi_request(
+    method: str,
+    path: str,
+    params: dict | None = None,
+    body: dict | None = None,
+    headers: list[tuple[bytes, bytes]] | None = None,
+) -> tuple[int, dict]:
+    """Invoke the FastAPI ASGI app directly without httpx."""
+    status_code, parsed_body, _ = call_asgi_request_full(
+        method, path, params=params, body=body, headers=headers
+    )
+    return status_code, parsed_body
 
 
 def call_asgi_get(path: str, params: dict | None = None) -> tuple[int, dict]:
@@ -97,7 +120,11 @@ class SearchEndpointTests(unittest.TestCase):
     def setUp(self):
         _negative_cache.clear()
         _resolved_url_cache.clear()
+        _fetched_html_cache.clear()
         _rss_query_cache.clear()
+        _article_text_cache.clear()
+        _gemini_thread_local.conn = None
+        reset_rate_limits()
         self.engine = create_engine(
             "sqlite:///:memory:",
             connect_args={"check_same_thread": False},
@@ -1092,9 +1119,56 @@ class SearchEndpointTests(unittest.TestCase):
         status_bad, _ = call_asgi_get("/articles/images", {"ids": "abc"})
         self.assertEqual(status_bad, 422)
 
+    def test_backfill_prioritizes_head_links_within_20_limit(self):
+        # Older/off-page articles inserted first (lowest IDs), visible page link inserted last
+        links_in_db_order = [
+            f"https://publisher.example.com/offpage-{i}" for i in range(25)
+        ]
+        visible_link = "https://publisher.example.com/page1-visible"
+
+        with self.TestingSessionLocal() as db:
+            for i, url in enumerate(links_in_db_order):
+                db.add(
+                    Articles(
+                        title=f"Offpage {i}",
+                        link=url,
+                        published="2026-12-15T08:00:00Z",
+                        content="Body",
+                        img_url=None,
+                    )
+                )
+            db.add(
+                Articles(
+                    title="Page 1 Visible",
+                    link=visible_link,
+                    published="2026-12-16T09:00:00Z",
+                    content="Body",
+                    img_url=None,
+                )
+            )
+            db.commit()
+
+        requested_batches: list[dict[int, str]] = []
+
+        def fake_batch(url_by_id):
+            requested_batches.append(dict(url_by_id))
+            return {aid: f"https://cdn.example.com/{aid}.jpg" for aid in url_by_id}
+
+        prioritized_links = [visible_link, *links_in_db_order]
+        with patch("main.fetch_opengraph_images_batch", side_effect=fake_batch):
+            _backfill_missing_images(self.TestingSessionLocal, prioritized_links)
+
+        self.assertEqual(len(requested_batches), 1)
+        self.assertEqual(len(requested_batches[0]), 20)
+        self.assertIn(visible_link, requested_batches[0].values())
+
 
 class AuthAndApiKeyTests(unittest.TestCase):
     def setUp(self):
+        _fetched_html_cache.clear()
+        _article_text_cache.clear()
+        _gemini_thread_local.conn = None
+        reset_rate_limits()
         self.engine = create_engine(
             "sqlite:///:memory:",
             connect_args={"check_same_thread": False},
@@ -1295,7 +1369,7 @@ class AuthAndApiKeyTests(unittest.TestCase):
             def __exit__(self, exc_type, exc, tb):
                 return False
 
-            def read(self):
+            def read(self, _n=-1):
                 return json.dumps(
                     {
                         "candidates": [
@@ -1374,6 +1448,295 @@ class AuthAndApiKeyTests(unittest.TestCase):
         )
         self.assertEqual(analysis_body["bias_leaning"], "Center")
         self.assertEqual(analysis_body["bias_score"], 22)
+
+    def test_security_encryption_headers_normalization_ratelimit_and_sqli(self):
+        status, signup_body, headers = call_asgi_request_full(
+            "POST",
+            "/auth/signup",
+            body={
+                "name": "Security Auditor",
+                "email": "sec@example.com",
+                "password": "password123",
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(headers.get("x-frame-options"), "DENY")
+        self.assertEqual(headers.get("cache-control"), "no-store")
+        auth_header = [
+            (b"authorization", f"Bearer {signup_body['access_token']}".encode("utf-8"))
+        ]
+
+        # Header injection / control characters rejected cleanly
+        bad_key_status, _ = call_asgi_request(
+            "PUT",
+            "/auth/api-key",
+            body={"google_api_key": "AIzaSyInjected\r\nKey123"},
+            headers=auth_header,
+        )
+        self.assertEqual(bad_key_status, 422)
+
+        # Pasted quotes and GEMINI_API_KEY= prefix are normalized, and key is encrypted at rest
+        clean_status, clean_body = call_asgi_request(
+            "PUT",
+            "/auth/api-key",
+            body={"google_api_key": ' "GEMINI_API_KEY=AIzaSyEncryptedKey7788" '},
+            headers=auth_header,
+        )
+        self.assertEqual(clean_status, 200)
+        self.assertTrue(clean_body["has_google_api_key"])
+        self.assertEqual(clean_body["google_api_key_hint"], "••••7788")
+
+        with self.TestingSessionLocal() as db:
+            db_user = db.query(User).filter(User.email == "sec@example.com").first()
+            self.assertIsNotNone(db_user)
+            self.assertTrue(db_user.google_api_key.startswith("enc$v1$"))
+            self.assertNotIn("AIzaSyEncryptedKey7788", db_user.google_api_key)
+
+            article = Articles(
+                title="Grid Reliability Update",
+                link="https://example.com/grid",
+                published="2026-12-16T08:00:00Z",
+                content="Normal article body.",
+            )
+            db.add(article)
+            db.commit()
+            db.refresh(article)
+            article_id = article.id
+
+        # Gemini HTTP 400 error details are surfaced safely while redacting any API key
+        err_payload = json.dumps(
+            {
+                "error": {
+                    "code": 400,
+                    "message": "API key not valid for AIzaSyEncryptedKey7788. Please pass a valid API key.",
+                }
+            }
+        ).encode("utf-8")
+        http_400 = HTTPError(
+            url="https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+            code=400,
+            msg="Bad Request",
+            hdrs=None,
+            fp=BytesIO(err_payload),
+        )
+        with (
+            patch(
+                "main.fetch_article_text_for_analysis",
+                return_value=("Normal article body.", "rss_snippet"),
+            ),
+            patch("ai_analyzer.urllib.request.urlopen", side_effect=http_400),
+        ):
+            err_status, err_body = call_asgi_request(
+                "POST", f"/articles/{article_id}/analyze", headers=auth_header
+            )
+        self.assertEqual(err_status, 400)
+        self.assertIn("API key not valid", err_body["detail"])
+        self.assertNotIn("AIzaSyEncryptedKey7788", err_body["detail"])
+        self.assertIn("[REDACTED_KEY]", err_body["detail"])
+
+        # SSRF blocks userinfo URLs and non-web ports
+        self.assertFalse(is_valid_public_image_url("https://user:pass@example.com/a.jpg"))
+        with patch(
+            "image_extractor.socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 22))],
+        ):
+            self.assertFalse(is_safe_fetch_url("https://example.com:22/ssh"))
+
+        # SQL injection payload in search is safely treated as a literal query
+        with patch("main.feedparser.parse", return_value={"entries": [], "bozo": False}):
+            sqli_status, sqli_body = call_asgi_get(
+                "/search", {"query": "' OR 1=1 --"}
+            )
+        self.assertEqual(sqli_status, 200)
+        self.assertEqual(sqli_body["total_articles"], 0)
+
+        # Rate limiting blocks repeated login brute force attempts
+        for _ in range(8):
+            attempt_status, _ = call_asgi_request(
+                "POST",
+                "/auth/login",
+                body={"email": "sec@example.com", "password": "wrongpassword"},
+            )
+            self.assertEqual(attempt_status, 401)
+        throttled_status, _ = call_asgi_request(
+            "POST",
+            "/auth/login",
+            body={"email": "sec@example.com", "password": "wrongpassword"},
+        )
+        self.assertEqual(throttled_status, 429)
+
+    def test_keepalive_gemini_connection_reuse_and_reconnect_and_text_cache(self):
+        import http.client
+        from ai_analyzer import analyze_article_with_gemini, fetch_article_text_for_analysis
+
+        created_conns = []
+        call_count = 0
+
+        class FakeKeepAliveResp:
+            def __init__(self, status_code: int, payload: dict):
+                self.status = status_code
+                self.reason = "OK"
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self, _n=-1):
+                return self._raw
+
+        class FakeHTTPSConnection:
+            def __init__(self, host, timeout=None, context=None):
+                self.host = host
+                created_conns.append(self)
+
+            def request(self, method, path, body=None, headers=None):
+                nonlocal call_count
+                call_count += 1
+                self._last_headers = headers
+                if call_count == 2:
+                    raise http.client.RemoteDisconnected("stale keep-alive")
+
+            def getresponse(self):
+                return FakeKeepAliveResp(
+                    200,
+                    {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "text": json.dumps(
+                                                {
+                                                    "summary": "Fast neutral summary.",
+                                                    "bias_leaning": "Center",
+                                                    "bias_leaning_score": 0,
+                                                    "bias_score": 15,
+                                                    "bias_explanation": "Objective reporting.",
+                                                    "key_indicators": ["Neutral"],
+                                                }
+                                            )
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                )
+
+            def close(self):
+                return None
+
+        with patch(
+            "ai_analyzer.http.client.HTTPSConnection",
+            side_effect=FakeHTTPSConnection,
+        ):
+            res1 = analyze_article_with_gemini(
+                title="Test Headline",
+                article_text="Test body.",
+                analysis_source="rss_snippet",
+                api_key="AIzaSyKeepAliveKey12345",
+            )
+            # Second call encounters RemoteDisconnected on reused socket and reconnects cleanly
+            res2 = analyze_article_with_gemini(
+                title="Test Headline 2",
+                article_text="Test body 2.",
+                analysis_source="rss_snippet",
+                api_key="AIzaSyKeepAliveKey12345",
+            )
+
+        self.assertEqual(res1["bias_leaning"], "Center")
+        self.assertEqual(res2["bias_score"], 15)
+        self.assertEqual(len(created_conns), 2)
+        self.assertEqual(call_count, 3)
+
+        # Verify article text cache skips second publisher fetch
+        open_calls = 0
+
+        class FakeHtmlResp:
+            headers = {"Content-Type": "text/html; charset=utf-8"}
+
+            def geturl(self):
+                return "https://publisher.example.com/cached-story"
+
+            def read(self, _n=-1):
+                return (
+                    b"<html><body><article><p>"
+                    + b"Long policy paragraph with details about the energy transition. " * 6
+                    + b"</p></article></body></html>"
+                )
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def fake_open(_self, _req, timeout=None):
+            nonlocal open_calls
+            open_calls += 1
+            return FakeHtmlResp()
+
+        with (
+            patch(
+                "image_extractor.socket.getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            ),
+            patch("ai_analyzer.urllib.request.OpenerDirector.open", new=fake_open),
+        ):
+            txt1, src1 = fetch_article_text_for_analysis(
+                "https://publisher.example.com/cached-story", "Title", "Snippet"
+            )
+            txt2, src2 = fetch_article_text_for_analysis(
+                "https://publisher.example.com/cached-story", "Title", "Snippet"
+            )
+
+        self.assertEqual(src1, "full_article")
+        self.assertEqual(src2, "full_article")
+        self.assertEqual(txt1, txt2)
+        self.assertEqual(open_calls, 1)
+
+        # Verify fetch_opengraph_image populates _fetched_html_cache so analysis skips HTTP
+        og_calls = 0
+
+        class FakeOgAndBodyResp:
+            headers = {"Content-Type": "text/html; charset=utf-8"}
+
+            def geturl(self):
+                return "https://publisher.example.com/shared-story"
+
+            def read(self, _n=-1):
+                return (
+                    b'<html><head><meta property="og:image" content="https://cdn.example.com/shared.jpg" /></head>'
+                    b"<body><article><p>"
+                    + b"Detailed energy grid reporting for shared HTML cache validation across requests. " * 5
+                    + b"</p></article></body></html>"
+                )
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def fake_og_open(_self, _req, timeout=None):
+            nonlocal og_calls
+            og_calls += 1
+            return FakeOgAndBodyResp()
+
+        with (
+            patch(
+                "image_extractor.socket.getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            ),
+            patch("image_extractor.urllib.request.OpenerDirector.open", new=fake_og_open),
+        ):
+            img_url = fetch_opengraph_image("https://publisher.example.com/shared-story")
+            shared_txt, shared_src = fetch_article_text_for_analysis(
+                "https://publisher.example.com/shared-story", "Shared", "Snippet"
+            )
+
+        self.assertEqual(og_calls, 1)
+        self.assertEqual(img_url, "https://cdn.example.com/shared.jpg")
+        self.assertEqual(shared_src, "full_article")
+        self.assertIn("Detailed energy grid reporting", shared_txt)
 
 
 if __name__ == "__main__":
