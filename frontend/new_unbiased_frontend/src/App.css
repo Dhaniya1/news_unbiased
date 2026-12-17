@@ -221,6 +221,7 @@
   align-items: center;
   gap: 0.5rem;
   overflow-x: auto;
+  scrollbar-width: thin;
 }
 
 .topic-pill {
@@ -1185,6 +1186,59 @@
 .api-key-form-buttons {
   display: flex;
   gap: 0.45rem;
+}
+
+.api-key-guide,
+.api-key-help-details {
+  padding: 0.55rem 0.65rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-paper);
+  background-color: var(--bg-paper);
+  font-size: 0.76rem;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+.api-key-help-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.api-key-help-details[open] summary {
+  margin-bottom: 0.35rem;
+}
+
+.api-key-guide-title {
+  margin: 0 0 0.32rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.api-key-guide-steps {
+  margin: 0;
+  padding-left: 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+}
+
+.api-key-guide-steps a {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.api-key-guide-steps a:hover {
+  text-decoration: underline;
+}
+
+.api-key-guide-steps code {
+  font-size: 0.72rem;
+  padding: 0.05rem 0.25rem;
+  border-radius: 4px;
+  background-color: var(--bg-subtle);
+  color: var(--ink);
 }
 
 .auth-backdrop {

@@ -10,7 +10,7 @@ import os
 import re
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import quote, urlparse
 import urllib.request
 
@@ -33,6 +33,14 @@ from comparison_engine import (
     discover_related_articles,
     generate_cross_publisher_comparison,
     hydrate_compared_articles,
+)
+from categories import (
+    DEFAULT_CATEGORY_ID,
+    build_category_rss_url,
+    filter_category_articles,
+    get_category_config,
+    list_categories,
+    score_category_article,
 )
 from fact_check_engine import (
     FACT_CHECK_VERSION,
@@ -80,6 +88,7 @@ from schemas import (
     AudioBriefingResponse,
     AuthResponse,
     BriefingGenerateRequest,
+    CategoriesResponse,
     LoginRequest,
     SearchResponse,
     SignupRequest,
@@ -104,6 +113,19 @@ _rss_feed_cache = InMemoryRSSCache(
 _rss_query_cache = _rss_feed_cache
 _rss_image_cache = InMemoryImageCache(max_size=1000)
 _rss_image_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="rss-img")
+_cold_fetch_locks: dict[str, threading.Lock] = {}
+_cold_fetch_locks_guard = threading.Lock()
+
+
+def _get_cold_fetch_lock(cache_key: str) -> threading.Lock:
+    with _cold_fetch_locks_guard:
+        lock = _cold_fetch_locks.get(cache_key)
+        if lock is None:
+            if len(_cold_fetch_locks) >= _RSS_CACHE_MAX_SIZE * 2:
+                _cold_fetch_locks.clear()
+            lock = threading.Lock()
+            _cold_fetch_locks[cache_key] = lock
+        return lock
 
 
 async def _periodic_homepage_refresh_loop() -> None:
@@ -418,6 +440,7 @@ def _refresh_rss_feed_sync(
     rss_url: str,
     *,
     enrich_in_background: bool = False,
+    filter_fn: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
 ) -> tuple[bool, float, float]:
     """Fetch and parse an RSS feed into the cache; preserve stale data on error."""
     try:
@@ -432,6 +455,8 @@ def _refresh_rss_feed_sync(
             return False, request_ms, parse_ms
 
         items = _prepare_rss_articles(entries)
+        if filter_fn is not None:
+            items = filter_fn(items)
         if not items and bozo:
             _rss_feed_cache.mark_refresh_failed(cache_key, "RSS returned empty bozo feed")
             return False, request_ms, parse_ms
@@ -458,6 +483,7 @@ def _get_feed_items_swr(
     cache_key: str,
     rss_url: str,
     background_tasks: BackgroundTasks,
+    filter_fn: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
 ) -> tuple[list[dict[str, Any]], bool, bool, float, float]:
     """Return (items, cached, stale, rss_request_ms, rss_parse_ms) with SWR."""
     lookup = _rss_feed_cache.get(cache_key)
@@ -468,15 +494,23 @@ def _get_feed_items_swr(
                 cache_key,
                 rss_url,
                 enrich_in_background=True,
+                filter_fn=filter_fn,
             )
         return lookup.items, True, lookup.is_stale, 0.0, 0.0
 
-    ok, request_ms, parse_ms = _refresh_rss_feed_sync(cache_key, rss_url)
-    after = _rss_feed_cache.get(cache_key)
-    if after is not None and after.items:
-        return after.items, False, (not ok), request_ms, parse_ms
+    with _get_cold_fetch_lock(cache_key):
+        again = _rss_feed_cache.get(cache_key)
+        if again is not None and again.items:
+            return again.items, True, again.is_stale, 0.0, 0.0
 
-    return [], False, (not ok), request_ms, parse_ms
+        ok, request_ms, parse_ms = _refresh_rss_feed_sync(
+            cache_key, rss_url, filter_fn=filter_fn
+        )
+        after = _rss_feed_cache.get(cache_key)
+        if after is not None and after.items:
+            return after.items, False, (not ok), request_ms, parse_ms
+
+        return [], False, (not ok), request_ms, parse_ms
 
 
 def _enrich_rss_images(
@@ -641,6 +675,78 @@ def homepage(
         "query": "Top Stories",
         "new_articles_saved": 0,
         "total_articles": len(all_items),
+        "skip": skip,
+        "limit": limit,
+        "articles": page_items,
+        "stale": is_stale,
+        "cached": from_cache,
+    }
+
+
+@app.get("/categories", response_model=CategoriesResponse)
+def get_categories_list(request: Request):
+    check_rate_limit("categories", get_client_ip(request), limit=60, window_seconds=60.0)
+    return {
+        "default_category": DEFAULT_CATEGORY_ID,
+        "categories": list_categories(),
+    }
+
+
+@app.get("/categories/{category}/articles", response_model=SearchResponse)
+def get_category_articles(
+    category: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    skip: int = Query(0, ge=0, description="Number of articles to skip"),
+    limit: int = Query(
+        15, ge=1, le=100, description="Maximum number of articles to return"
+    ),
+    sort: str = Query("newest", description="Sort order: newest or relevance"),
+    db: Session = Depends(get_db),
+):
+    check_rate_limit("categories", get_client_ip(request), limit=60, window_seconds=60.0)
+    category_cfg = get_category_config(category)
+    if category_cfg is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unknown news category: {category!r}.",
+        )
+
+    sort_mode = (sort or "newest").strip().lower()
+    if sort_mode not in ("newest", "relevance"):
+        raise HTTPException(
+            status_code=422,
+            detail="Unsupported sort option. Choose 'newest' or 'relevance'.",
+        )
+
+    cache_key = f"category:{category_cfg.id}"
+    rss_url = build_category_rss_url(category_cfg)
+    all_items, from_cache, is_stale, _, _ = _get_feed_items_swr(
+        cache_key,
+        rss_url,
+        background_tasks,
+        filter_fn=lambda items: filter_category_articles(category_cfg, items),
+    )
+
+    ordered_items = list(all_items)
+    if sort_mode == "relevance" and ordered_items:
+        ordered_items.sort(
+            key=lambda item: (
+                score_category_article(category_cfg, item),
+                _published_sort_timestamp(item.get("published")),
+            ),
+            reverse=True,
+        )
+
+    page_items = _overlay_cached_images(ordered_items[skip : skip + limit])
+    _schedule_rss_image_enrichment(background_tasks, db, page_items, ordered_items)
+
+    return {
+        "query": category_cfg.name,
+        "category": category_cfg.id,
+        "sort": sort_mode,
+        "new_articles_saved": 0,
+        "total_articles": len(ordered_items),
         "skip": skip,
         "limit": limit,
         "articles": page_items,

@@ -32,6 +32,19 @@ class SearchResponse(BaseModel):
     articles: list[ArticleResponse]
     stale: bool = False
     cached: bool = False
+    category: Optional[str] = None
+    sort: Optional[str] = None
+
+
+class CategoryItem(BaseModel):
+    id: str
+    name: str
+    description: str
+
+
+class CategoriesResponse(BaseModel):
+    default_category: str = "latest"
+    categories: list[CategoryItem] = Field(default_factory=list)
 
 
 class ArticleAnalyzeRequest(BaseModel):

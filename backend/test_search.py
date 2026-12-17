@@ -22,6 +22,12 @@ from audio_briefing_engine import (
     generate_briefing_script,
     select_briefing_articles,
 )
+from categories import (
+    CATEGORIES,
+    build_category_rss_url,
+    filter_category_articles,
+    get_category_config,
+)
 from comparison_engine import build_event_search_queries, discover_related_articles
 from dependencies import get_db
 from fact_check_engine import (
@@ -4035,6 +4041,245 @@ class AuthAndApiKeyTests(unittest.TestCase):
         self.assertEqual(s_fail_get, 200)
         self.assertEqual(b_fail_get["status"], "failed")
         self.assertIn("Failed to contact Gemini API", b_fail_get["error_message"])
+
+    def test_categories_registry_rss_query_filtering_and_deduplication(self):
+        # 1, 2, 3, 4 & 5. Centralized category config, RSS query construction, relevance filtering, dedup
+        s_list, b_list = call_asgi_get("/categories")
+        self.assertEqual(s_list, 200)
+        self.assertEqual(b_list["default_category"], "latest")
+        returned_ids = [c["id"] for c in b_list["categories"]]
+        for expected_id in (
+            "politics",
+            "technology",
+            "business",
+            "science",
+            "world",
+            "india",
+            "sports",
+            "entertainment",
+            "health",
+            "environment",
+            "education",
+            "lifestyle",
+        ):
+            self.assertIn(expected_id, returned_ids)
+        self.assertEqual(len(CATEGORIES), 12)
+
+        tech_cfg = get_category_config("technology")
+        india_cfg = get_category_config("india")
+        self.assertIsNotNone(tech_cfg)
+        self.assertIsNotNone(india_cfg)
+        self.assertIsNone(get_category_config("nonexistent_genre"))
+
+        tech_url = build_category_rss_url(tech_cfg)
+        india_url = build_category_rss_url(india_cfg)
+        self.assertIn("https://news.google.com/rss/search?q=", tech_url)
+        self.assertIn("technology", tech_url.lower())
+        self.assertIn("hl=en-IN&gl=IN&ceid=IN%3Aen", india_url)
+
+        raw_candidates = [
+            {
+                "title": "Open-source AI software benchmarks surge cleanly - TechCrunch",
+                "link": "https://techcrunch.example.com/ai-software-bench",
+                "published": "2026-12-17T10:00:00Z",
+                "content": "Developers tested new artificial intelligence cloud tooling.",
+            },
+            # Same canonical URL with tracking query -> removed
+            {
+                "title": "Open-source AI software benchmarks surge cleanly - TechCrunch",
+                "link": "https://techcrunch.example.com/ai-software-bench?utm_source=rss",
+                "published": "2026-12-17T10:00:00Z",
+                "content": "Developers tested new artificial intelligence cloud tooling.",
+            },
+            # Syndicated identical headline -> removed
+            {
+                "title": "Open-source AI software benchmarks surge cleanly - SyndicatedBlog",
+                "link": "https://syndicated.example.com/ai-bench-copy",
+                "published": "2026-12-17T10:05:00Z",
+                "content": "Reposted artificial intelligence software story.",
+            },
+            # Off-topic sports/gossip noise -> filtered out without Gemini calls
+            {
+                "title": "Premier League midfielder signs two-year contract extension - ESPN",
+                "link": "https://espn.example.com/midfielder-contract",
+                "published": "2026-12-17T11:00:00Z",
+                "content": "The football club confirmed the striker's contract through 2028.",
+            },
+            # Excluded unrelated recipe -> filtered out
+            {
+                "title": "Classic apple pie recipe for winter dinner parties - FoodBlog",
+                "link": "https://food.example.com/apple-pie-recipe",
+                "published": "2026-12-17T11:30:00Z",
+                "content": "Warm spiced apple pie served with vanilla cream.",
+            },
+        ]
+
+        filtered = filter_category_articles(tech_cfg, raw_candidates)
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(filtered[0]["link"], "https://techcrunch.example.com/ai-software-bench")
+
+    def test_category_endpoints_caching_swr_concurrency_pagination_and_failures(self):
+        # Invalid category -> 404; invalid sort & pagination -> 422
+        s_bad_cat, _ = call_asgi_get("/categories/astrology_now/articles")
+        self.assertEqual(s_bad_cat, 404)
+        s_bad_sort, _ = call_asgi_get("/categories/technology/articles", {"sort": "random"})
+        self.assertEqual(s_bad_sort, 422)
+        s_bad_page, _ = call_asgi_get("/categories/technology/articles", {"skip": -1, "limit": 200})
+        self.assertEqual(s_bad_page, 422)
+
+        tech_entries = [
+            SimpleNamespace(
+                title="Semiconductor fab expands AI chip capacity - Reuters",
+                link="https://reuters.example.com/tech-1",
+                published="Thu, 17 Dec 2026 12:00:00 GMT",
+                summary="New semiconductor lithography plant boosts AI hardware supply.",
+                source=SimpleNamespace(title="Reuters"),
+            ),
+            SimpleNamespace(
+                title="Cloud cybersecurity patch fixes zero-day flaw - Wired",
+                link="https://wired.example.com/tech-2",
+                published="Thu, 17 Dec 2026 11:00:00 GMT",
+                summary="Software engineers issued urgent cybersecurity updates.",
+                source=SimpleNamespace(title="Wired"),
+            ),
+            SimpleNamespace(
+                title="Quantum software kit released for robotics labs - IEEE",
+                link="https://ieee.example.com/tech-3",
+                published="Thu, 17 Dec 2026 10:00:00 GMT",
+                summary="Developers gain open digital simulation tools.",
+                source=SimpleNamespace(title="IEEE"),
+            ),
+            # Off-topic item inside RSS feed should be filtered cleanly
+            SimpleNamespace(
+                title="Championship cricket test match ends in thrilling draw - ESPN",
+                link="https://espn.example.com/cricket-draw",
+                published="Thu, 17 Dec 2026 13:00:00 GMT",
+                summary="Bowlers claimed eight wickets on day five.",
+                source=SimpleNamespace(title="ESPN"),
+            ),
+        ]
+        sports_entries = [
+            SimpleNamespace(
+                title="Championship cricket test match ends in thrilling draw - ESPN",
+                link="https://espn.example.com/cricket-draw",
+                published="Thu, 17 Dec 2026 13:00:00 GMT",
+                summary="Bowlers claimed eight wickets on day five at the stadium.",
+                source=SimpleNamespace(title="ESPN"),
+            ),
+        ]
+
+        rss_calls: list[str] = []
+
+        def fake_rss_parse(rss_url):
+            rss_calls.append(rss_url)
+            if "sports" in rss_url:
+                return SimpleNamespace(entries=sports_entries, bozo=0)
+            if "entertainment" in rss_url:
+                return SimpleNamespace(entries=[], bozo=0)
+            if "health" in rss_url:
+                raise RuntimeError("Health RSS timeout")
+            return SimpleNamespace(entries=tech_entries, bozo=0)
+
+        with patch("main.feedparser.parse", side_effect=fake_rss_parse):
+            # Cold fetch for technology -> filters out cricket, stores only in category:technology
+            s1, b1 = call_asgi_get("/categories/technology/articles", {"skip": 0, "limit": 2})
+            # Cache hit + pagination page 2
+            s2, b2 = call_asgi_get("/categories/technology/articles", {"skip": 2, "limit": 2})
+            # Independent category fetch for sports
+            s3, b3 = call_asgi_get("/categories/sports/articles", {"skip": 0, "limit": 15})
+            # Empty valid category
+            s4, b4 = call_asgi_get("/categories/entertainment/articles", {"skip": 0, "limit": 15})
+            # Cold RSS failure
+            s5, b5 = call_asgi_get("/categories/health/articles", {"skip": 0, "limit": 15})
+
+        self.assertEqual(s1, 200)
+        self.assertEqual(b1["category"], "technology")
+        self.assertEqual(b1["query"], "Technology")
+        self.assertEqual(b1["total_articles"], 3)
+        self.assertEqual(len(b1["articles"]), 2)
+        self.assertFalse(b1["cached"])
+        self.assertFalse(b1["stale"])
+
+        # Page 2 returns cached page 2 without extra RSS calls!
+        self.assertEqual(s2, 200)
+        self.assertTrue(b2["cached"])
+        self.assertEqual(len(b2["articles"]), 1)
+        self.assertEqual(b2["articles"][0]["link"], "https://ieee.example.com/tech-3")
+
+        # Sports cached independently without disturbing technology cache
+        self.assertEqual(s3, 200)
+        self.assertEqual(b3["category"], "sports")
+        self.assertEqual(b3["total_articles"], 1)
+        self.assertEqual(b3["articles"][0]["link"], "https://espn.example.com/cricket-draw")
+        self.assertEqual(len(_rss_feed_cache.get("category:technology").items), 3)
+
+        # Empty category returns 0 articles cleanly (not stale)
+        self.assertEqual(s4, 200)
+        self.assertEqual(b4["total_articles"], 0)
+        self.assertEqual(b4["articles"], [])
+        self.assertFalse(b4["stale"])
+
+        # Cold RSS failure surfaces stale=True, empty articles cleanly
+        self.assertEqual(s5, 200)
+        self.assertTrue(b5["stale"])
+        self.assertFalse(b5["cached"])
+        self.assertEqual(b5["articles"], [])
+
+        # Category RSS browsing must NOT insert articles into PostgreSQL Articles table
+        with self.TestingSessionLocal() as db:
+            self.assertEqual(db.query(Articles).count(), 0)
+
+        # 8 & 9. Stale-while-revalidate refresh + concurrent refresh deduplication
+        entry_tech = _rss_feed_cache._entries["category:technology"]
+        entry_tech.fetched_at = time.monotonic() - 999.0  # force stale!
+
+        updated_tech_entries = [
+            SimpleNamespace(
+                title="Fresh AI chip breakthrough announced today - Reuters",
+                link="https://reuters.example.com/tech-fresh",
+                published="Thu, 17 Dec 2026 15:00:00 GMT",
+                summary="Next-generation semiconductor technology unveiled.",
+                source=SimpleNamespace(title="Reuters"),
+            ),
+        ]
+
+        # When already refreshing, try_start_refresh prevents duplicate concurrent refresh
+        _rss_feed_cache.try_start_refresh("category:technology")
+        try:
+            with patch("main.feedparser.parse") as mock_should_not_run:
+                s_conc, b_conc = call_asgi_get("/categories/technology/articles", {"skip": 0, "limit": 15})
+            self.assertEqual(s_conc, 200)
+            self.assertTrue(b_conc["stale"])
+            self.assertTrue(b_conc["cached"])
+            mock_should_not_run.assert_not_called()
+        finally:
+            entry_tech.refreshing = False
+
+        # Now let SWR refresh in background -> first request returns stale cache, triggers background refresh
+        with patch(
+            "main.feedparser.parse",
+            return_value=SimpleNamespace(entries=updated_tech_entries, bozo=0),
+        ):
+            s_swr1, b_swr1 = call_asgi_get("/categories/technology/articles", {"skip": 0, "limit": 15})
+            self.assertEqual(s_swr1, 200)
+            self.assertTrue(b_swr1["stale"])
+            self.assertTrue(b_swr1["cached"])
+
+        # Subsequent request receives newly refreshed fresh items!
+        with patch("main.feedparser.parse") as mock_no_fetch:
+            s_swr2, b_swr2 = call_asgi_get("/categories/technology/articles", {"skip": 0, "limit": 15})
+        self.assertEqual(s_swr2, 200)
+        self.assertFalse(b_swr2["stale"])
+        self.assertTrue(b_swr2["cached"])
+        self.assertEqual(b_swr2["articles"][0]["link"], "https://reuters.example.com/tech-fresh")
+        mock_no_fetch.assert_not_called()
+
+        # Sort=relevance orders highest keyword-scored articles first cleanly
+        s_rel, b_rel = call_asgi_get(
+            "/categories/technology/articles", {"skip": 0, "limit": 15, "sort": "relevance"}
+        )
+        self.assertEqual(s_rel, 200)
+        self.assertEqual(b_rel["sort"], "relevance")
 
 
 if __name__ == "__main__":

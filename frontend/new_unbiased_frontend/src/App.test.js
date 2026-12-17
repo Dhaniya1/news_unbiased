@@ -694,7 +694,7 @@ describe('News Unbiased RSS-first frontend integration', () => {
           google_api_key_hint: '••••9876',
         });
       }
-      if (url === '/search?query=India&skip=0&limit=15') {
+      if (url === '/categories/india/articles?skip=0&limit=15&sort=newest') {
         return jsonResponse({
           query: 'India',
           new_articles_saved: 0,
@@ -756,8 +756,15 @@ describe('News Unbiased RSS-first frontend integration', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Account menu' }));
     expect(screen.getByText('Priya Nair')).toBeInTheDocument();
+    expect(screen.getByText('How to get a Gemini API key')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Add Google API Key' }));
+    expect(
+      screen.getByText(/Where to find or create your Gemini API key/i)
+    ).toBeInTheDocument();
+    const aiStudioLink = screen.getAllByRole('link', { name: /google ai studio/i })[0];
+    expect(aiStudioLink).toHaveAttribute('href', 'https://aistudio.google.com/apikey');
+    expect(aiStudioLink).toHaveAttribute('target', '_blank');
     fireEvent.change(screen.getByLabelText('Google API Key'), {
       target: { value: 'AIzaSyTest9876' },
     });
@@ -854,7 +861,7 @@ describe('News Unbiased RSS-first frontend integration', () => {
       if (url === '/homepage?skip=0&limit=15') {
         return jsonResponse(emptyHomepagePayload());
       }
-      if (url === '/search?query=India&skip=0&limit=15') {
+      if (url === '/categories/india/articles?skip=0&limit=15&sort=newest') {
         return jsonResponse({
           query: 'India',
           new_articles_saved: 0,
@@ -952,7 +959,10 @@ describe('News Unbiased RSS-first frontend integration', () => {
 
     render(<App />);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Climate' }));
+    fireEvent.change(screen.getByLabelText(/search news topics/i), {
+      target: { value: 'Climate' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /^search$/i }));
     await waitFor(() => {
       expect(screen.getByText('Solar Microgrid Expansion')).toBeInTheDocument();
     });
@@ -987,7 +997,7 @@ describe('News Unbiased RSS-first frontend integration', () => {
       screen.queryByRole('img', { name: 'Solar Microgrid Expansion' })
     ).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Climate' }));
+    fireEvent.click(screen.getByRole('button', { name: /^search$/i }));
     await waitFor(() => {
       expect(
         screen.getByRole('img', { name: 'Solar Microgrid Expansion' })
@@ -1021,7 +1031,7 @@ describe('News Unbiased RSS-first frontend integration', () => {
         if (url === '/homepage?skip=0&limit=15') {
           return jsonResponse(emptyHomepagePayload());
         }
-        if (url === '/search?query=India&skip=0&limit=15') {
+        if (url === '/categories/india/articles?skip=0&limit=15&sort=newest') {
           return jsonResponse({
             query: 'India',
             new_articles_saved: 0,
@@ -2080,4 +2090,242 @@ describe('News Unbiased RSS-first frontend integration', () => {
       });
     }
   }, 10000);
+
+  test('renders category navigation bar, fetches category feeds, resets pagination, reuses cache, aborts rapid switches, and preserves analysis', async () => {
+    window.localStorage.setItem('news_unbiased_token', 'jwt-cat-user');
+
+    const requestedUrls = [];
+    const abortedUrls = [];
+
+    jest.spyOn(global, 'fetch').mockImplementation(async (url, options = {}) => {
+      requestedUrls.push(url);
+      if (url === '/auth/me') {
+        return jsonResponse({
+          id: 21,
+          name: 'Cat User',
+          email: 'cat@example.com',
+          has_google_api_key: true,
+          google_api_key_hint: 'AIza...4321',
+        });
+      }
+      if (url === '/homepage?skip=0&limit=15') {
+        return jsonResponse({
+          query: 'Top Stories',
+          new_articles_saved: 0,
+          total_articles: 1,
+          skip: 0,
+          limit: 15,
+          articles: [
+            {
+              id: null,
+              title: 'Latest Homepage Headline - AP',
+              link: 'https://ap.example.com/latest',
+              published: '2026-12-17T10:00:00Z',
+              content: 'Top stories lead.',
+              img_url: null,
+            },
+          ],
+        });
+      }
+      if (url === '/categories') {
+        return jsonResponse({
+          default_category: 'latest',
+          categories: [
+            { id: 'politics', name: 'Politics', description: 'Politics' },
+            { id: 'technology', name: 'Technology', description: 'Tech' },
+            { id: 'business', name: 'Business', description: 'Business' },
+            { id: 'science', name: 'Science', description: 'Science' },
+            { id: 'world', name: 'World News', description: 'World' },
+            { id: 'india', name: 'India', description: 'India' },
+            { id: 'sports', name: 'Sports', description: 'Sports' },
+            { id: 'entertainment', name: 'Entertainment', description: 'Entertainment' },
+            { id: 'health', name: 'Health', description: 'Health' },
+            { id: 'environment', name: 'Environment', description: 'Environment' },
+            { id: 'education', name: 'Education', description: 'Education' },
+            { id: 'lifestyle', name: 'Lifestyle', description: 'Lifestyle' },
+          ],
+        });
+      }
+      if (url === '/categories/technology/articles?skip=0&limit=15&sort=newest') {
+        return jsonResponse({
+          query: 'Technology',
+          category: 'technology',
+          sort: 'newest',
+          new_articles_saved: 0,
+          total_articles: 16,
+          skip: 0,
+          limit: 15,
+          articles: [
+            {
+              id: null,
+              title: 'AI Chip Architecture Unveiled - Reuters',
+              link: 'https://reuters.example.com/ai-chip',
+              published: '2026-12-17T12:00:00Z',
+              content: 'Engineers announced a new AI processor.',
+              img_url: null,
+            },
+          ],
+          cached: false,
+          stale: false,
+        });
+      }
+      if (url === '/categories/technology/articles?skip=15&limit=15&sort=newest') {
+        return jsonResponse({
+          query: 'Technology',
+          category: 'technology',
+          sort: 'newest',
+          new_articles_saved: 0,
+          total_articles: 16,
+          skip: 15,
+          limit: 15,
+          articles: [
+            {
+              id: null,
+              title: 'Open Source Kernel Release - LWN',
+              link: 'https://lwn.example.com/kernel',
+              published: '2026-12-17T09:00:00Z',
+              content: 'Kernel maintainers published LTS update.',
+              img_url: null,
+            },
+          ],
+          cached: false,
+          stale: false,
+        });
+      }
+      if (url === '/categories/science/articles?skip=0&limit=15&sort=newest') {
+        return jsonResponse({
+          query: 'Science',
+          category: 'science',
+          sort: 'newest',
+          new_articles_saved: 0,
+          total_articles: 0,
+          skip: 0,
+          limit: 15,
+          articles: [],
+          cached: false,
+          stale: false,
+        });
+      }
+      if (url === '/categories/health/articles?skip=0&limit=15&sort=newest') {
+        return new Promise((_resolve, reject) => {
+          if (options.signal) {
+            options.signal.addEventListener('abort', () => {
+              abortedUrls.push(url);
+              const abortErr = new Error('Aborted');
+              abortErr.name = 'AbortError';
+              reject(abortErr);
+            });
+          }
+        });
+      }
+      if (url === '/categories/sports/articles?skip=0&limit=15&sort=newest') {
+        return jsonResponse({
+          query: 'Sports',
+          category: 'sports',
+          sort: 'newest',
+          new_articles_saved: 0,
+          total_articles: 1,
+          skip: 0,
+          limit: 15,
+          articles: [
+            {
+              id: null,
+              title: 'Championship Final Goes to Overtime - ESPN',
+              link: 'https://espn.example.com/final-overtime',
+              published: '2026-12-17T14:00:00Z',
+              content: 'thrilling final match highlight.',
+              img_url: null,
+            },
+          ],
+          cached: false,
+          stale: false,
+        });
+      }
+      if (url === '/articles/analyze' && options.method === 'POST') {
+        return jsonResponse({
+          article_id: 901,
+          status: 'completed',
+          summary: 'Summary of the championship final match.',
+          is_political: false,
+          bias_score: 8,
+          bias_explanation: 'Neutral sports match recap.',
+          key_indicators: [],
+          analysis_source: 'full_article',
+          cached: true,
+        });
+      }
+      return jsonResponse({ images: {}, images_by_link: {} });
+    });
+
+    render(<App />);
+    await screen.findByText('Latest Homepage Headline - AP');
+
+    // Category bar renders Latest + all 12 categories cleanly with Latest highlighted by default
+    const categoryNav = screen.getByRole('navigation', { name: /news categories/i });
+    const latestBtn = screen.getByRole('button', { name: 'Latest' });
+    expect(latestBtn).toHaveClass('is-active');
+    expect(latestBtn).toHaveAttribute('aria-pressed', 'true');
+    for (const label of [
+      'Politics',
+      'Technology',
+      'Business',
+      'Science',
+      'World News',
+      'India',
+      'Sports',
+      'Entertainment',
+      'Health',
+      'Environment',
+      'Education',
+      'Lifestyle',
+    ]) {
+      expect(categoryNav).toHaveTextContent(label);
+    }
+
+    // Select Technology -> updates feed, active highlight, and supports pagination
+    const techBtn = screen.getByRole('button', { name: 'Technology' });
+    fireEvent.click(techBtn);
+    await screen.findByText('AI Chip Architecture Unveiled - Reuters');
+    expect(techBtn).toHaveClass('is-active');
+    expect(latestBtn).not.toHaveClass('is-active');
+    expect(screen.getByRole('heading', { name: 'Technology' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /^next$/i }));
+    await screen.findByText('Open Source Kernel Release - LWN');
+
+    // Switching to Science resets pagination to skip=0 and displays empty state cleanly
+    const scienceBtn = screen.getByRole('button', { name: 'Science' });
+    fireEvent.click(scienceBtn);
+    await screen.findByText(/No articles are currently available in "Science"/i);
+    expect(requestedUrls).toContain('/categories/science/articles?skip=0&limit=15&sort=newest');
+
+    // Switching back to Technology page 0 reuses frontend client cache without redundant fetch!
+    const techCallsBefore = requestedUrls.filter(
+      (u) => u === '/categories/technology/articles?skip=0&limit=15&sort=newest'
+    ).length;
+    fireEvent.click(techBtn);
+    await screen.findByText('AI Chip Architecture Unveiled - Reuters');
+    const techCallsAfter = requestedUrls.filter(
+      (u) => u === '/categories/technology/articles?skip=0&limit=15&sort=newest'
+    ).length;
+    expect(techCallsAfter).toBe(techCallsBefore);
+
+    // Rapid category switch (Health slow request -> Sports) aborts Health request cleanly
+    fireEvent.click(screen.getByRole('button', { name: 'Health' }));
+    const sportsBtn = screen.getByRole('button', { name: 'Sports' });
+    fireEvent.click(sportsBtn);
+    await screen.findByText('Championship Final Goes to Overtime - ESPN');
+    expect(abortedUrls).toContain('/categories/health/articles?skip=0&limit=15&sort=newest');
+    expect(sportsBtn).toHaveClass('is-active');
+
+    // Opening and closing AI analysis panel preserves active category selection & feed
+    fireEvent.click(
+      screen.getByRole('button', { name: /Championship Final Goes to Overtime - ESPN/i })
+    );
+    await screen.findByText('Summary of the championship final match.');
+    expect(sportsBtn).toHaveClass('is-active');
+    fireEvent.click(screen.getByRole('button', { name: /close analysis panel/i }));
+    expect(sportsBtn).toHaveClass('is-active');
+    expect(screen.getByText('Championship Final Goes to Overtime - ESPN')).toBeInTheDocument();
+  });
 });

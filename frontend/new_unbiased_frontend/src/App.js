@@ -9,6 +9,8 @@ import {
   fetchArticleFactCheck,
   fetchArticleImages,
   fetchAudioBriefingById,
+  fetchCategories,
+  fetchCategoryArticles,
   fetchCurrentUser,
   fetchHomepageFeed,
   fetchLatestAudioBriefing,
@@ -27,15 +29,24 @@ import logo from './assets/logo.jpg';
 import './App.css';
 
 const PAGE_SIZE = 15;
+const CATEGORY_CLIENT_CACHE_TTL_MS = 240_000;
 const THEME_STORAGE_KEY = 'news_unbiased_theme';
 const TOKEN_STORAGE_KEY = 'news_unbiased_token';
-const SUGGESTED_TOPICS = [
-  'India',
-  'Technology',
-  'Global Economy',
-  'Climate',
-  'World Politics',
-  'Artificial Intelligence',
+const DEFAULT_CATEGORY_ID = 'latest';
+const DEFAULT_CATEGORIES = [
+  { id: 'latest', name: 'Latest' },
+  { id: 'politics', name: 'Politics' },
+  { id: 'technology', name: 'Technology' },
+  { id: 'business', name: 'Business' },
+  { id: 'science', name: 'Science' },
+  { id: 'world', name: 'World News' },
+  { id: 'india', name: 'India' },
+  { id: 'sports', name: 'Sports' },
+  { id: 'entertainment', name: 'Entertainment' },
+  { id: 'health', name: 'Health' },
+  { id: 'environment', name: 'Environment' },
+  { id: 'education', name: 'Education' },
+  { id: 'lifestyle', name: 'Lifestyle' },
 ];
 const IMAGE_POLL_DELAYS_MS = [2000, 4500, 7500, 11500, 16000];
 const ANALYSIS_POLL_INTERVAL_MS = 1000;
@@ -1726,6 +1737,8 @@ function App() {
   const [queryInput, setQueryInput] = useState('');
   const [activeQuery, setActiveQuery] = useState('Top Stories');
   const [feedMode, setFeedMode] = useState('homepage');
+  const [categories, setCategories] = useState(DEFAULT_CATEGORIES);
+  const [activeCategory, setActiveCategory] = useState(DEFAULT_CATEGORY_ID);
   const [skip, setSkip] = useState(0);
   const [articles, setArticles] = useState([]);
   const [totalArticles, setTotalArticles] = useState(0);
@@ -1782,6 +1795,7 @@ function App() {
   const [apiKeyError, setApiKeyError] = useState(null);
 
   const abortControllerRef = useRef(null);
+  const categoryCacheRef = useRef({});
   const analysisAbortRef = useRef(null);
   const activeAnalysisKeyRef = useRef(null);
   const comparisonAbortRef = useRef(null);
@@ -2096,6 +2110,7 @@ function App() {
     setLoading(true);
     setError(null);
     setFeedMode('homepage');
+    setActiveCategory(DEFAULT_CATEGORY_ID);
     setActiveQuery('Top Stories');
     setSkip(nextSkip);
     setSelectedArticle(null);
@@ -2137,7 +2152,111 @@ function App() {
 
   useEffect(() => {
     runHomepageFeed(0);
+    const catController = new AbortController();
+    fetchCategories({ signal: catController.signal })
+      .then((data) => {
+        if (
+          !catController.signal.aborted &&
+          data &&
+          Array.isArray(data.categories) &&
+          data.categories.length > 0
+        ) {
+          setCategories([{ id: DEFAULT_CATEGORY_ID, name: 'Latest' }, ...data.categories]);
+        }
+      })
+      .catch(() => {
+        // Keep built-in category registry if metadata fetch fails or aborts.
+      });
+    return () => catController.abort();
   }, [runHomepageFeed]);
+
+  async function runCategoryFeed(categoryId, nextSkip = 0, { force = false } = {}) {
+    if (!categoryId || categoryId === DEFAULT_CATEGORY_ID) {
+      runHomepageFeed(nextSkip);
+      return;
+    }
+
+    const matchedCategory = categories.find((c) => c.id === categoryId);
+    const displayName = (matchedCategory && matchedCategory.name) || categoryId;
+
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setError(null);
+    setFeedMode('category');
+    setActiveCategory(categoryId);
+    setActiveQuery(displayName);
+    setSkip(nextSkip);
+    setSelectedArticle(null);
+    setAnalysisLoading(false);
+    setAnalysisStatusText(null);
+    setAnalysisError(null);
+    activeAnalysisKeyRef.current = null;
+
+    const cacheKey = `${categoryId}:${nextSkip}:newest`;
+    const cachedEntry = !force ? categoryCacheRef.current[cacheKey] : null;
+    if (
+      cachedEntry &&
+      Date.now() - cachedEntry.fetchedAt < CATEGORY_CLIENT_CACHE_TTL_MS
+    ) {
+      const cachedData = cachedEntry.data;
+      setLoading(false);
+      setArticles(Array.isArray(cachedData.articles) ? cachedData.articles : []);
+      setTotalArticles(
+        typeof cachedData.total_articles === 'number' ? cachedData.total_articles : 0
+      );
+      setFeedStale(Boolean(cachedData.stale));
+      setFeedCached(true);
+      setSkip(typeof cachedData.skip === 'number' ? cachedData.skip : nextSkip);
+      setHasSearched(true);
+      setSearchRevision((prev) => prev + 1);
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const data = await fetchCategoryArticles({
+        category: categoryId,
+        skip: nextSkip,
+        limit: PAGE_SIZE,
+        signal: controller.signal,
+      });
+
+      if (controller.signal.aborted) {
+        return;
+      }
+
+      if (data && Array.isArray(data.articles)) {
+        categoryCacheRef.current[cacheKey] = {
+          data,
+          fetchedAt: Date.now(),
+        };
+      }
+
+      setArticles(Array.isArray(data.articles) ? data.articles : []);
+      setTotalArticles(typeof data.total_articles === 'number' ? data.total_articles : 0);
+      setFeedStale(Boolean(data.stale));
+      setFeedCached(Boolean(data.cached));
+      setSkip(typeof data.skip === 'number' ? data.skip : nextSkip);
+      setHasSearched(true);
+      setSearchRevision((prev) => prev + 1);
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return;
+      }
+      setError(
+        err && err.message ? err.message : `Failed to load ${displayName} news.`
+      );
+      setHasSearched(true);
+    } finally {
+      if (abortControllerRef.current === controller) {
+        setLoading(false);
+      }
+    }
+  }
 
   async function runSearch(searchQuery, nextSkip) {
     if (abortControllerRef.current) {
@@ -2149,6 +2268,7 @@ function App() {
     setLoading(true);
     setError(null);
     setFeedMode('search');
+    setActiveCategory(null);
     setActiveQuery(searchQuery);
     setSkip(nextSkip);
     setSelectedArticle(null);
@@ -3057,9 +3177,24 @@ function App() {
     runSearch(cleaned, 0);
   }
 
-  function handleTopicClick(topic) {
-    setQueryInput(topic);
-    runSearch(topic, 0);
+  function handleCategoryClick(categoryId) {
+    if (!categoryId) {
+      return;
+    }
+    if (
+      (categoryId === DEFAULT_CATEGORY_ID &&
+        feedMode === 'homepage' &&
+        skip === 0 &&
+        !loading) ||
+      (feedMode === 'category' &&
+        activeCategory === categoryId &&
+        skip === 0 &&
+        !loading)
+    ) {
+      return;
+    }
+    setQueryInput('');
+    runCategoryFeed(categoryId, 0);
   }
 
   function handlePreviousPage() {
@@ -3069,6 +3204,8 @@ function App() {
     const nextSkip = Math.max(0, skip - PAGE_SIZE);
     if (feedMode === 'homepage') {
       runHomepageFeed(nextSkip);
+    } else if (feedMode === 'category' && activeCategory) {
+      runCategoryFeed(activeCategory, nextSkip);
     } else if (activeQuery) {
       runSearch(activeQuery, nextSkip);
     }
@@ -3081,6 +3218,8 @@ function App() {
     const nextSkip = skip + PAGE_SIZE;
     if (feedMode === 'homepage') {
       runHomepageFeed(nextSkip);
+    } else if (feedMode === 'category' && activeCategory) {
+      runCategoryFeed(activeCategory, nextSkip);
     } else if (activeQuery) {
       runSearch(activeQuery, nextSkip);
     }
@@ -3092,6 +3231,8 @@ function App() {
     }
     if (feedMode === 'homepage') {
       runHomepageFeed(skip);
+    } else if (feedMode === 'category' && activeCategory) {
+      runCategoryFeed(activeCategory, skip, { force: true });
     } else if (activeQuery) {
       runSearch(activeQuery, skip);
     }
@@ -3288,6 +3429,29 @@ function App() {
                             value={apiKeyInput}
                             onChange={(event) => setApiKeyInput(event.target.value)}
                           />
+                          <div className="api-key-guide" aria-label="How to get a Gemini API key">
+                            <p className="api-key-guide-title">
+                              Where to find or create your Gemini API key:
+                            </p>
+                            <ol className="api-key-guide-steps">
+                              <li>
+                                Visit{' '}
+                                <a
+                                  href="https://aistudio.google.com/apikey"
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >
+                                  Google AI Studio
+                                </a>{' '}
+                                and sign in with your Google account.
+                              </li>
+                              <li>
+                                Click <strong>Create API key</strong> (or copy an existing{' '}
+                                <code>AIza...</code> key).
+                              </li>
+                              <li>Paste the key above and click Save key.</li>
+                            </ol>
+                          </div>
                           <div className="api-key-form-buttons">
                             <button
                               type="submit"
@@ -3325,6 +3489,30 @@ function App() {
                               : 'Add Google API Key'}
                           </button>
 
+                          {!currentUser.has_google_api_key && (
+                            <details className="api-key-help-details">
+                              <summary>How to get a Gemini API key</summary>
+                              <ol className="api-key-guide-steps">
+                                <li>
+                                  Open{' '}
+                                  <a
+                                    href="https://aistudio.google.com/apikey"
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                  >
+                                    Google AI Studio
+                                  </a>{' '}
+                                  and sign in.
+                                </li>
+                                <li>
+                                  Click <strong>Create API key</strong> or copy your existing{' '}
+                                  <code>AIza...</code> key.
+                                </li>
+                                <li>Return here, click Add Google API Key, and save it.</li>
+                              </ol>
+                            </details>
+                          )}
+
                           {currentUser.has_google_api_key && (
                             <button
                               type="button"
@@ -3355,21 +3543,23 @@ function App() {
           </div>
         </div>
 
-        <nav className="topic-ribbon" aria-label="Trending topics">
+        <nav className="topic-ribbon" aria-label="News categories">
           <div className="topic-ribbon-inner">
-            {SUGGESTED_TOPICS.map((topic) => {
+            {categories.map((cat) => {
               const isActive =
-                feedMode === 'search' &&
-                activeQuery &&
-                activeQuery.toLowerCase() === topic.toLowerCase();
+                (cat.id === DEFAULT_CATEGORY_ID &&
+                  feedMode === 'homepage' &&
+                  activeCategory === DEFAULT_CATEGORY_ID) ||
+                (feedMode === 'category' && activeCategory === cat.id);
               return (
                 <button
-                  key={topic}
+                  key={cat.id}
                   type="button"
                   className={`topic-pill ${isActive ? 'is-active' : ''}`}
-                  onClick={() => handleTopicClick(topic)}
+                  aria-pressed={isActive}
+                  onClick={() => handleCategoryClick(cat.id)}
                 >
-                  {topic}
+                  {cat.name}
                 </button>
               );
             })}
@@ -3440,7 +3630,9 @@ function App() {
 
         {!loading && !error && hasSearched && articles.length === 0 && (
           <div className="empty-state">
-            No articles found for &ldquo;{activeQuery}&rdquo;. Try a different search term.
+            {feedMode === 'category'
+              ? `No articles are currently available in "${activeQuery}". Try another category or check back soon.`
+              : `No articles found for "${activeQuery}". Try a different search term.`}
           </div>
         )}
 

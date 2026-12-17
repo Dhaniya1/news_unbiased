@@ -74,6 +74,35 @@ export async function searchArticles({ query, skip = 0, limit = 20, signal } = {
   });
 }
 
+export async function fetchCategories({ signal } = {}) {
+  return requestJson(`${API_BASE_URL}/categories`, {
+    method: 'GET',
+    signal,
+  });
+}
+
+export async function fetchCategoryArticles({
+  category,
+  skip = 0,
+  limit = 15,
+  sort = 'newest',
+  signal,
+} = {}) {
+  const params = new URLSearchParams({
+    skip: String(skip),
+    limit: String(limit),
+    sort: String(sort || 'newest'),
+  });
+
+  return requestJson(
+    `${API_BASE_URL}/categories/${encodeURIComponent(category)}/articles?${params.toString()}`,
+    {
+      method: 'GET',
+      signal,
+    }
+  );
+}
+
 export async function analyzeArticle({
   article,
   articleId,
