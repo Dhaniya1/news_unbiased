@@ -363,6 +363,29 @@ export async function loginUser({ email, password } = {}) {
   });
 }
 
+export async function fetchAuthConfig({ signal } = {}) {
+  return requestJson(`${API_BASE_URL}/auth/config`, {
+    method: 'GET',
+    signal,
+  });
+}
+
+export async function authenticateWithGoogle({
+  credential = null,
+  accessToken = null,
+  signal,
+} = {}) {
+  return requestJson(`${API_BASE_URL}/auth/google`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      credential: credential || null,
+      access_token: accessToken || null,
+    }),
+    signal,
+  });
+}
+
 export async function fetchCurrentUser({ token, signal } = {}) {
   return requestJson(`${API_BASE_URL}/auth/me`, {
     method: 'GET',

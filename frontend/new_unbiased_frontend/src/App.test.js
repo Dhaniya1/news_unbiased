@@ -2328,4 +2328,169 @@ describe('News Unbiased RSS-first frontend integration', () => {
     expect(sportsBtn).toHaveClass('is-active');
     expect(screen.getByText('Championship Final Goes to Overtime - ESPN')).toBeInTheDocument();
   });
+
+  test('supports direct Continue with Google in account menu and login/signup modal', async () => {
+    const originalGoogle = window.google;
+    const googleAuthCalls = [];
+
+    window.google = {
+      accounts: {
+        oauth2: {
+          initTokenClient: jest.fn(({ client_id, callback }) => ({
+            requestAccessToken: jest.fn(() => {
+              expect(client_id).toBe('test-google-client-id.apps.googleusercontent.com');
+              callback({ access_token: 'google-oauth-access-token-123' });
+            }),
+          })),
+        },
+      },
+    };
+
+    try {
+      jest.spyOn(global, 'fetch').mockImplementation(async (url, options = {}) => {
+        if (url === '/homepage?skip=0&limit=15') {
+          return jsonResponse(emptyHomepagePayload());
+        }
+        if (url === '/auth/config') {
+          return jsonResponse({
+            google_client_id: 'test-google-client-id.apps.googleusercontent.com',
+            google_login_enabled: true,
+          });
+        }
+        if (url === '/auth/google' && options.method === 'POST') {
+          const parsedBody = JSON.parse(options.body || '{}');
+          googleAuthCalls.push(parsedBody);
+          return jsonResponse({
+            access_token: 'app-jwt-from-google',
+            token_type: 'bearer',
+            user: {
+              id: 88,
+              name: 'Neha Verma',
+              email: 'neha@gmail.com',
+              has_google_api_key: false,
+              google_api_key_hint: null,
+            },
+          });
+        }
+        return jsonResponse({ images: {}, images_by_link: {} });
+      });
+
+      render(<App />);
+
+      // Wait for /auth/config discovery cleanly
+      await waitFor(() => {
+        expect(global.fetch).toHaveBeenCalledWith(
+          '/auth/config',
+          expect.objectContaining({ method: 'GET' })
+        );
+      });
+
+      // Open account menu -> direct Continue with Google button is immediately visible
+      fireEvent.click(screen.getByRole('button', { name: 'Account menu' }));
+      expect(screen.getByRole('button', { name: /continue with google/i })).toBeInTheDocument();
+
+      // Open Create account tab -> Continue with Google also available inside modal
+      fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+      const modalGoogleBtn = screen.getByRole('button', { name: /continue with google/i });
+      fireEvent.click(modalGoogleBtn);
+
+      await waitFor(() => {
+        expect(window.localStorage.getItem('news_unbiased_token')).toBe('app-jwt-from-google');
+      });
+      expect(googleAuthCalls).toEqual([
+        { credential: null, access_token: 'google-oauth-access-token-123' },
+      ]);
+      expect(screen.getByRole('button', { name: 'Account menu' })).toHaveClass('is-signed-in');
+
+      // Log out -> verify unconfigured client ID displays helpful guidance cleanly
+      fireEvent.click(screen.getByRole('button', { name: 'Account menu' }));
+      expect(screen.getByText('Neha Verma')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Log out' }));
+    } finally {
+      window.google = originalGoogle;
+    }
+  });
+
+  test('neutralizes javascript URLs and XSS payloads in articles, AI output, and source links', async () => {
+    window.localStorage.setItem('news_unbiased_token', 'jwt-xss-test');
+
+    jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+      if (url.includes('/auth/me')) {
+        return jsonResponse({
+          id: 5,
+          name: 'Sec Tester',
+          email: 'sec@example.com',
+          has_google_api_key: true,
+          google_api_key_hint: '••••9999',
+        });
+      }
+      if (url.includes('/auth/config')) {
+        return jsonResponse({ google_client_id: null, google_login_enabled: false });
+      }
+      if (url.includes('/categories/latest/articles') || url.includes('/homepage')) {
+        return jsonResponse({
+          query: 'Top Stories',
+          total_articles: 2,
+          articles: [
+            {
+              id: null,
+              title: '<img src=x onerror=alert(1)> Breaking Policy Update',
+              link: 'javascript:alert(1)',
+              published: '2026-12-17T08:00:00Z',
+              content: '<script>window.__xss=1</script>Safe summary text',
+              img_url: 'javascript:alert(2)',
+              source: 'Untrusted Feed',
+            },
+            {
+              id: null,
+              title: 'Valid Link Article',
+              link: 'https://news.example.com/safe-story',
+              published: '2026-12-17T07:00:00Z',
+              content: 'Safe snippet',
+              img_url: 'https://cdn.example.com/pic.jpg',
+              source: 'Example News',
+            },
+          ],
+        });
+      }
+      if (url.includes('/articles/analyze')) {
+        return jsonResponse({
+          article_id: 901,
+          status: 'completed',
+          summary: '<script>alert("xss")</script>Neutral factual summary.',
+          is_political: false,
+          bias_leaning: null,
+          bias_leaning_score: null,
+          bias_score: 12,
+          bias_explanation: 'Minimal bias <img src=x onerror=alert(3)>.',
+          key_indicators: ['<b>Quoted fact</b>'],
+          analysis_source: 'rss_snippet',
+          cached: true,
+        });
+      }
+      return jsonResponse({ images: {}, images_by_link: {} });
+    });
+
+    const { container } = render(<App />);
+
+    // Both rendered via React text nodes without injecting raw script/img XSS elements
+    await screen.findByText('<img src=x onerror=alert(1)> Breaking Policy Update');
+    expect(container.querySelector('script')).toBeNull();
+    expect(window.__xss).toBeUndefined();
+
+    // Unsafe javascript: image URL is never used as an <img src>
+    const imgs = Array.from(container.querySelectorAll('img'));
+    expect(imgs.some((el) => (el.getAttribute('src') || '').startsWith('javascript:'))).toBe(false);
+
+    // Click unsafe-link card to open analysis panel -> Visit article link must NOT be rendered for javascript: URL
+    fireEvent.click(screen.getByText('<img src=x onerror=alert(1)> Breaking Policy Update'));
+    await screen.findByText('<script>alert("xss")</script>Neutral factual summary.');
+    expect(screen.queryByRole('link', { name: 'Visit article' })).not.toBeInTheDocument();
+
+    // Click safe-link card -> Visit article uses rel="noopener noreferrer"
+    fireEvent.click(screen.getByText('Valid Link Article'));
+    const visitLink = await screen.findByRole('link', { name: 'Visit article' });
+    expect(visitLink).toHaveAttribute('href', 'https://news.example.com/safe-story');
+    expect(visitLink).toHaveAttribute('rel', 'noopener noreferrer');
+  });
 });

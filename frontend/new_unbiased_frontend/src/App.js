@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   analyzeArticle,
+  authenticateWithGoogle,
   compareArticle,
   deleteGoogleApiKey,
   factCheckArticle,
@@ -9,6 +10,7 @@ import {
   fetchArticleFactCheck,
   fetchArticleImages,
   fetchAudioBriefingById,
+  fetchAuthConfig,
   fetchCategories,
   fetchCategoryArticles,
   fetchCurrentUser,
@@ -20,6 +22,7 @@ import {
   searchArticles,
   signupUser,
 } from './api/newsApi';
+import { requestGoogleAccessToken } from './auth/googleAuth';
 import {
   ALLOWED_PLAYBACK_RATES,
   createTtsBriefingPlayer,
@@ -197,9 +200,40 @@ function getBiasLevelLabel(biasScore) {
   return { label: 'High Bias', className: 'bias-high' };
 }
 
+function GoogleLogoIcon() {
+  return (
+    <svg
+      className="google-g-icon"
+      viewBox="0 0 24 24"
+      width="18"
+      height="18"
+      aria-hidden="true"
+    >
+      <path
+        fill="#4285F4"
+        d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 24c3.3 0 6.08-1.09 8.1-2.96l-3.88-3.05c-1.08.73-2.46 1.16-4.22 1.16-3.24 0-5.99-2.19-6.97-5.13H1.03v3.14C3.04 21.15 7.2 24 12 24z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.03 14.02c-.25-.73-.39-1.52-.39-2.32s.14-1.59.39-2.32V6.24H1.03C.37 7.55 0 9.03 0 11.7s.37 4.15 1.03 5.46l4-3.14z"
+      />
+      <path
+        fill="#EA4335"
+        d="M12 4.75c1.79 0 3.4.62 4.67 1.82l3.5-3.5C18.07 1.19 15.3 0 12 0 7.2 0 3.04 2.85 1.03 6.24l4 3.14C6.01 6.94 8.76 4.75 12 4.75z"
+      />
+    </svg>
+  );
+}
+
 function AuthModal({
   initialMode,
   pendingApiKeyAfterAuth,
+  googleAuthBusy,
+  onGoogleLogin,
   onClose,
   onSuccess,
 }) {
@@ -322,6 +356,20 @@ function AuthModal({
             <span>{error}</span>
           </div>
         )}
+
+        <button
+          type="button"
+          className="google-auth-button"
+          disabled={submitting || googleAuthBusy}
+          onClick={() => onGoogleLogin({ onError: setError })}
+        >
+          <GoogleLogoIcon />
+          <span>{googleAuthBusy ? 'Connecting to Google...' : 'Continue with Google'}</span>
+        </button>
+
+        <div className="auth-divider" aria-hidden="true">
+          <span>or continue with email</span>
+        </div>
 
         <form className="auth-form" onSubmit={handleSubmit}>
           {mode === 'signup' && (
@@ -1785,6 +1833,10 @@ function App() {
 
   const [authToken, setAuthToken] = useState(getInitialToken);
   const [currentUser, setCurrentUser] = useState(null);
+  const [googleClientId, setGoogleClientId] = useState(() =>
+    (process.env.REACT_APP_GOOGLE_CLIENT_ID || '').trim()
+  );
+  const [googleAuthBusy, setGoogleAuthBusy] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState(null);
   const [pendingApiKeyAfterAuth, setPendingApiKeyAfterAuth] = useState(false);
@@ -1852,6 +1904,28 @@ function App() {
 
     return () => controller.abort();
   }, [authToken]);
+
+  useEffect(() => {
+    if (googleClientId) {
+      return undefined;
+    }
+    const controller = new AbortController();
+    fetchAuthConfig({ signal: controller.signal })
+      .then((cfg) => {
+        if (
+          !controller.signal.aborted &&
+          cfg &&
+          typeof cfg.google_client_id === 'string' &&
+          cfg.google_client_id.trim()
+        ) {
+          setGoogleClientId(cfg.google_client_id.trim());
+        }
+      })
+      .catch(() => {
+        // Non-fatal if /auth/config is unavailable in test mocks or offline mode.
+      });
+    return () => controller.abort();
+  }, [googleClientId]);
 
   useEffect(() => {
     if (!userMenuOpen) {
@@ -3092,6 +3166,35 @@ function App() {
     }
   }
 
+  async function handleGoogleLogin({ onError } = {}) {
+    if (googleAuthBusy) {
+      return;
+    }
+    if (typeof onError === 'function') {
+      onError(null);
+    } else {
+      setApiKeyError(null);
+    }
+
+    setGoogleAuthBusy(true);
+    try {
+      const accessToken = await requestGoogleAccessToken(googleClientId);
+      const authData = await authenticateWithGoogle({ accessToken });
+      setUserMenuOpen(false);
+      handleAuthSuccess(authData);
+    } catch (err) {
+      const msg =
+        err && err.message ? err.message : 'Unable to complete Google sign-in.';
+      if (typeof onError === 'function') {
+        onError(msg);
+      } else {
+        setApiKeyError(msg);
+      }
+    } finally {
+      setGoogleAuthBusy(false);
+    }
+  }
+
   function handleOpenApiKeyFlow() {
     setApiKeyError(null);
     setApiKeyStatus(null);
@@ -3354,9 +3457,25 @@ function App() {
                     <>
                       <div className="user-dropdown-header">
                         <strong>Your Account</strong>
-                        <span>Sign in to save and use your Google API key.</span>
+                        <span>Sign in with Google or your News Unbiased account.</span>
                       </div>
+                      {apiKeyError && (
+                        <div className="menu-feedback is-error" role="alert">
+                          {apiKeyError}
+                        </div>
+                      )}
                       <div className="user-dropdown-actions">
+                        <button
+                          type="button"
+                          className="google-auth-button"
+                          disabled={googleAuthBusy}
+                          onClick={() => handleGoogleLogin({ onError: setApiKeyError })}
+                        >
+                          <GoogleLogoIcon />
+                          <span>
+                            {googleAuthBusy ? 'Connecting...' : 'Continue with Google'}
+                          </span>
+                        </button>
                         <button
                           type="button"
                           className="menu-action-button is-primary"
@@ -3734,6 +3853,8 @@ function App() {
         <AuthModal
           initialMode={authModalMode}
           pendingApiKeyAfterAuth={pendingApiKeyAfterAuth}
+          googleAuthBusy={googleAuthBusy}
+          onGoogleLogin={handleGoogleLogin}
           onClose={() => {
             setAuthModalMode(null);
             setPendingApiKeyAfterAuth(false);

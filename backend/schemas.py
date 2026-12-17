@@ -51,7 +51,7 @@ class ArticleAnalyzeRequest(BaseModel):
     title: Optional[str] = Field(default=None, max_length=1000)
     link: str = Field(..., min_length=1, max_length=2048)
     published: Optional[str] = Field(default=None, max_length=128)
-    content: Optional[str] = None
+    content: Optional[str] = Field(default=None, max_length=50_000)
     img_url: Optional[str] = Field(default=None, max_length=2048)
     force: bool = False
 
@@ -251,6 +251,16 @@ class SignupRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: str = Field(..., min_length=3, max_length=255)
     password: str = Field(..., min_length=1, max_length=128)
+
+
+class GoogleAuthRequest(BaseModel):
+    credential: Optional[str] = Field(default=None, max_length=8192)
+    access_token: Optional[str] = Field(default=None, max_length=4096)
+
+
+class AuthConfigResponse(BaseModel):
+    google_client_id: Optional[str] = None
+    google_login_enabled: bool = False
 
 
 class ApiKeyUpdateRequest(BaseModel):

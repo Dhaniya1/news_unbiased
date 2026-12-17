@@ -1280,6 +1280,54 @@
   margin-bottom: 1rem;
 }
 
+.google-auth-button {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  padding: 0.56rem 0.9rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-paper);
+  background-color: var(--bg-paper);
+  color: var(--ink);
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.google-auth-button:hover:not(:disabled) {
+  border-color: var(--accent);
+  background-color: var(--bg-subtle);
+}
+
+.google-auth-button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.google-g-icon {
+  flex-shrink: 0;
+}
+
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  margin: 0.85rem 0;
+  color: var(--ink-muted);
+  font-size: 0.76rem;
+}
+
+.auth-divider::before,
+.auth-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background-color: var(--border-paper);
+}
+
 .auth-tab {
   padding: 0.42rem 0.95rem;
   border: none;

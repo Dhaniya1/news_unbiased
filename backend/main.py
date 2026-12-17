@@ -12,13 +12,16 @@ import threading
 import time
 from typing import Any, Callable, Optional
 from urllib.parse import quote, urlparse
+import urllib.error
 import urllib.request
 
 from ai_analyzer import (
     ANALYSIS_VERSION,
     analyze_article_with_gemini,
     fetch_article_text_for_analysis,
+    format_safe_public_error,
     get_active_gemini_model,
+    scrub_sensitive_text,
 )
 from audio_briefing_engine import (
     ALLOWED_DURATION_TYPES,
@@ -49,14 +52,17 @@ from fact_check_engine import (
     verify_claims_against_evidence,
 )
 from auth import (
+    _OAUTH_NO_PASSWORD_MARKER,
     check_rate_limit,
     create_access_token,
     decrypt_api_key,
     encrypt_api_key,
     get_client_ip,
     get_current_user,
+    get_google_oauth_client_id,
     hash_password,
     verify_dummy_password,
+    verify_google_auth_tokens,
     verify_password,
 )
 import feedparser
@@ -65,9 +71,12 @@ from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Req
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from image_extractor import (
+    build_safe_opener,
     fetch_opengraph_images_batch,
     is_negatively_cached,
+    is_safe_fetch_url,
     is_valid_public_image_url,
+    safe_decompress_bytes,
 )
 from models import (
     ArticleAnalysis,
@@ -86,9 +95,11 @@ from schemas import (
     ArticleFactCheckResponse,
     ArticleImagesResponse,
     AudioBriefingResponse,
+    AuthConfigResponse,
     AuthResponse,
     BriefingGenerateRequest,
     CategoriesResponse,
+    GoogleAuthRequest,
     LoginRequest,
     SearchResponse,
     SignupRequest,
@@ -188,6 +199,22 @@ async def add_security_headers(request: Request, call_next):
     response.headers.setdefault(
         "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
     )
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    )
+    trust_proxy = os.getenv("TRUST_PROXY_HEADERS", "").strip().lower() in ("1", "true", "yes")
+    force_hsts = os.getenv("FORCE_HSTS", "").strip().lower() in ("1", "true", "yes")
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    is_https = (
+        request.url.scheme == "https"
+        or force_hsts
+        or (trust_proxy and forwarded_proto == "https")
+    )
+    if is_https:
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+        )
     if (
         request.url.path.startswith("/auth/")
         or request.url.path.endswith("/analyze")
@@ -607,11 +634,34 @@ def _fetch_and_parse_rss(rss_url: str) -> tuple[Any, float, float]:
         parse_ms = (time.perf_counter() - t_parse0) * 1000.0
         return feed, 0.0, parse_ms
 
+    if not is_safe_fetch_url(rss_url):
+        err = ValueError(f"Blocked unsafe RSS URL: {rss_url}")
+        logger.warning("RSS HTTP request blocked for unsafe URL=%r", rss_url)
+        return feedparser.FeedParserDict(entries=[], bozo=1, bozo_exception=err), 0.0, 0.0
+
     t_req0 = time.perf_counter()
     req = urllib.request.Request(rss_url, headers={"User-Agent": "Mozilla/5.0"})
     try:
-        with urllib.request.urlopen(req, timeout=10.0) as resp:
-            rss_bytes = resp.read(_MAX_RSS_BYTES)
+        if getattr(urllib.request.urlopen, "__module__", "") != "urllib.request":
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                raw_bytes = resp.read(_MAX_RSS_BYTES)
+                rss_bytes = safe_decompress_bytes(
+                    raw_bytes,
+                    resp.headers.get("Content-Encoding") if getattr(resp, "headers", None) else None,
+                    _MAX_RSS_BYTES,
+                )
+        else:
+            opener = build_safe_opener(max_redirects=5)
+            with opener.open(req, timeout=10.0) as resp:
+                final_url = resp.geturl() or rss_url
+                if not is_safe_fetch_url(final_url):
+                    raise urllib.error.URLError(f"Blocked unsafe RSS redirect target: {final_url}")
+                raw_bytes = resp.read(_MAX_RSS_BYTES)
+                rss_bytes = safe_decompress_bytes(
+                    raw_bytes,
+                    resp.headers.get("Content-Encoding") if getattr(resp, "headers", None) else None,
+                    _MAX_RSS_BYTES,
+                )
         request_ms = (time.perf_counter() - t_req0) * 1000.0
     except Exception as exc:
         request_ms = (time.perf_counter() - t_req0) * 1000.0
@@ -857,10 +907,12 @@ def search(
 
 @app.get("/articles/images", response_model=ArticleImagesResponse)
 def get_article_images(
+    request: Request,
     ids: Optional[str] = Query(default=None, max_length=2000, description="Comma-separated article IDs"),
     links: Optional[list[str]] = Query(default=None, description="Article URLs to check for enriched images"),
     db: Session = Depends(get_db),
 ):
+    check_rate_limit("article_images", get_client_ip(request), limit=120, window_seconds=60.0)
     images_by_id: dict[str, str] = {}
     images_by_link: dict[str, str] = {}
     pending_links: list[str] = []
@@ -907,7 +959,9 @@ def get_article_images(
 
     if links:
         cleaned_links = [
-            item.strip() for item in links if isinstance(item, str) and item.strip()
+            item.strip()
+            for item in links
+            if isinstance(item, str) and item.strip() and len(item.strip()) <= 2048
         ][:100]
         if cleaned_links:
             images_by_link = _rss_image_cache.get_many(cleaned_links)
@@ -1103,6 +1157,76 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
         raise HTTPException(status_code=401, detail="Invalid email or password.")
     if not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    token = create_access_token(user_id=user.id, email=user.email)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": _serialize_user(user),
+    }
+
+
+@app.get("/auth/config", response_model=AuthConfigResponse)
+def get_auth_config():
+    client_id = get_google_oauth_client_id()
+    return {
+        "google_client_id": client_id or None,
+        "google_login_enabled": bool(client_id),
+    }
+
+
+@app.post("/auth/google", response_model=AuthResponse)
+def google_auth(
+    payload: GoogleAuthRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    check_rate_limit("google_auth", get_client_ip(request), limit=15, window_seconds=60.0)
+
+    try:
+        google_profile = verify_google_auth_tokens(
+            credential=payload.credential,
+            access_token=payload.access_token,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    email = google_profile["email"]
+    if not _EMAIL_PATTERN.match(email):
+        raise HTTPException(status_code=422, detail="Google account returned an invalid email.")
+    display_name = google_profile["name"] or email.split("@", 1)[0]
+
+    try:
+        User.__table__.create(bind=db.get_bind(), checkfirst=True)
+        user = db.query(User).filter(User.email == email).first()
+        if user is None:
+            user = User(
+                name=display_name,
+                email=email,
+                password_hash=_OAUTH_NO_PASSWORD_MARKER,
+            )
+            db.add(user)
+            db.commit()
+            db.refresh(user)
+        elif not user.name and display_name:
+            user.name = display_name
+            db.commit()
+            db.refresh(user)
+    except IntegrityError:
+        db.rollback()
+        user = db.query(User).filter(User.email == email).first()
+        if user is None:
+            raise HTTPException(
+                status_code=500, detail="Database error during Google sign-in."
+            )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error during Google sign-in")
+        raise HTTPException(
+            status_code=500, detail="Database error during Google sign-in."
+        ) from exc
 
     token = create_access_token(user_id=user.id, email=user.email)
     return {
@@ -1340,8 +1464,12 @@ def _run_article_analysis_job(
         finally:
             db.close()
     except Exception as exc:
-        error_msg = str(exc).strip() or "Failed to generate AI analysis."
-        logger.warning("Background analysis failed for article id=%s: %s", article_id, error_msg)
+        safe_msg = format_safe_public_error(exc, "Failed to generate AI analysis.")
+        logger.warning(
+            "Background analysis failed for article id=%s: %s",
+            article_id,
+            scrub_sensitive_text(str(exc)),
+        )
         db = session_factory()
         try:
             record = (
@@ -1351,7 +1479,7 @@ def _run_article_analysis_job(
             )
             if record is not None:
                 record.status = "failed"
-                record.error_message = error_msg[:500]
+                record.error_message = safe_msg[:500]
                 record.updated_at = datetime.now(timezone.utc)
                 db.commit()
         except SQLAlchemyError:
@@ -1796,9 +1924,13 @@ def _run_article_comparison_job(
         finally:
             db.close()
     except Exception as exc:
-        error_msg = str(exc).strip() or "Failed to generate cross-publisher comparison."
+        safe_msg = format_safe_public_error(
+            exc, "Failed to generate cross-publisher comparison."
+        )
         logger.warning(
-            "Background comparison failed for article id=%s: %s", article_id, error_msg
+            "Background comparison failed for article id=%s: %s",
+            article_id,
+            scrub_sensitive_text(str(exc)),
         )
         db = session_factory()
         try:
@@ -1809,7 +1941,7 @@ def _run_article_comparison_job(
             )
             if record is not None:
                 record.status = "failed"
-                record.error_message = error_msg[:500]
+                record.error_message = safe_msg[:500]
                 record.updated_at = datetime.now(timezone.utc)
                 db.commit()
         except SQLAlchemyError:
@@ -2185,9 +2317,11 @@ def _run_article_fact_check_job(
         finally:
             db.close()
     except Exception as exc:
-        error_msg = str(exc).strip() or "Failed to generate AI fact-check."
+        safe_msg = format_safe_public_error(exc, "Failed to generate AI fact-check.")
         logger.warning(
-            "Background fact-check failed for article id=%s: %s", article_id, error_msg
+            "Background fact-check failed for article id=%s: %s",
+            article_id,
+            scrub_sensitive_text(str(exc)),
         )
         db = session_factory()
         try:
@@ -2198,7 +2332,7 @@ def _run_article_fact_check_job(
             )
             if record is not None:
                 record.status = "failed"
-                record.error_message = error_msg[:500]
+                record.error_message = safe_msg[:500]
                 record.updated_at = datetime.now(timezone.utc)
                 db.commit()
         except SQLAlchemyError:
@@ -2572,12 +2706,12 @@ def _run_audio_briefing_job(
         finally:
             db.close()
     except Exception as exc:
-        error_msg = str(exc).strip() or "Failed to generate audio briefing."
+        safe_msg = format_safe_public_error(exc, "Failed to generate audio briefing.")
         logger.warning(
             "Background audio briefing failed for id=%s duration=%s: %s",
             briefing_id,
             duration_type,
-            error_msg,
+            scrub_sensitive_text(str(exc)),
         )
         db = session_factory()
         try:
@@ -2588,7 +2722,7 @@ def _run_audio_briefing_job(
             )
             if record is not None:
                 record.status = "failed"
-                record.error_message = error_msg[:500]
+                record.error_message = safe_msg[:500]
                 record.updated_at = datetime.now(timezone.utc)
                 db.commit()
         except SQLAlchemyError:
@@ -2750,7 +2884,7 @@ def get_latest_audio_briefing(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _ = current_user
+    check_rate_limit("briefings_read", str(current_user.id), limit=60, window_seconds=60.0)
     normalized_duration: str | None = None
     if duration_type is not None:
         cleaned = duration_type.strip().lower()
@@ -2798,7 +2932,7 @@ def get_audio_briefing_by_id(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _ = current_user
+    check_rate_limit("briefings_read", str(current_user.id), limit=60, window_seconds=60.0)
     try:
         _ensure_briefing_table_once(db)
         record = (

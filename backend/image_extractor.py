@@ -1,13 +1,14 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import gzip
 import html
 from html.parser import HTMLParser
+import http.client
 import ipaddress
 import json
 import logging
 import re
 import socket
+import ssl
 import threading
 import time
 from typing import Any, Callable
@@ -15,6 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from urllib.parse import urljoin, urlparse
+import zlib
 
 from rss_cache import canonicalize_article_url
 
@@ -355,6 +357,146 @@ def is_safe_fetch_url(url: str | None) -> bool:
     return True
 
 
+_TLS_CONTEXT = ssl.create_default_context()
+
+
+def safe_decompress_bytes(
+    raw_bytes: bytes, content_encoding: str | None, max_bytes: int
+) -> bytes:
+    """Safely decompress gzip/deflate HTTP payloads up to a strict uncompressed byte cap."""
+    if not raw_bytes or max_bytes <= 0:
+        return b""
+    encoding = (content_encoding or "").lower()
+    wbits: int | None = None
+    if "gzip" in encoding:
+        wbits = 16 + zlib.MAX_WBITS
+    elif "deflate" in encoding:
+        wbits = zlib.MAX_WBITS
+    if wbits is None:
+        return raw_bytes[:max_bytes]
+
+    try:
+        decomp = zlib.decompressobj(wbits)
+        decompressed = decomp.decompress(raw_bytes, max_bytes)
+        remaining = max_bytes - len(decompressed)
+        if remaining > 0 and not decomp.unconsumed_tail:
+            decompressed += decomp.flush(remaining)
+        return decompressed[:max_bytes]
+    except zlib.error:
+        if "deflate" in encoding and wbits == zlib.MAX_WBITS:
+            try:
+                decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                decompressed = decomp.decompress(raw_bytes, max_bytes)
+                remaining = max_bytes - len(decompressed)
+                if remaining > 0 and not decomp.unconsumed_tail:
+                    decompressed += decomp.flush(remaining)
+                return decompressed[:max_bytes]
+            except zlib.error:
+                pass
+        return raw_bytes[:max_bytes]
+
+
+def _resolve_pinned_public_ip(hostname: str | None, port: int) -> str:
+    """Resolve hostname once, verify all returned IPs are public, and return one pinned IP."""
+    cleaned_host = (hostname or "").strip().strip("[]")
+    if not cleaned_host or _is_disallowed_hostname(cleaned_host):
+        raise urllib.error.URLError(f"Blocked unsafe hostname: {hostname!r}")
+    if port not in (80, 443):
+        raise urllib.error.URLError(f"Blocked unsafe port: {port}")
+
+    try:
+        ip_obj = ipaddress.ip_address(cleaned_host)
+        if not _is_public_ip(ip_obj):
+            raise urllib.error.URLError(f"Blocked non-public IP: {ip_obj}")
+        return str(ip_obj)
+    except ValueError:
+        pass
+
+    try:
+        addr_info = socket.getaddrinfo(cleaned_host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise urllib.error.URLError(
+            f"DNS resolution failed for {cleaned_host!r}: {exc}"
+        ) from exc
+
+    if not addr_info:
+        raise urllib.error.URLError(f"DNS returned no addresses for {cleaned_host!r}")
+
+    validated_ips: list[str] = []
+    for entry in addr_info:
+        sockaddr = entry[4]
+        if not sockaddr:
+            raise urllib.error.URLError(f"Invalid DNS address entry for {cleaned_host!r}")
+        resolved_ip_str = sockaddr[0].split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(resolved_ip_str)
+        except ValueError as exc:
+            raise urllib.error.URLError(
+                f"Malformed DNS IP for {cleaned_host!r}: {resolved_ip_str!r}"
+            ) from exc
+        if not _is_public_ip(resolved_ip):
+            raise urllib.error.URLError(
+                f"Blocked non-public resolved IP {resolved_ip} for {cleaned_host!r}"
+            )
+        validated_ips.append(str(resolved_ip))
+
+    return validated_ips[0]
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection pinned to the validated public IP from a single DNS lookup."""
+
+    def connect(self) -> None:
+        port = self.port or 80
+        pinned_ip = _resolve_pinned_public_ip(self.host, port)
+        sock = socket.create_connection((pinned_ip, port), self.timeout, self.source_address)
+        if getattr(self, "_tunnel_host", None):
+            self.sock = sock
+            self._tunnel()
+        else:
+            self.sock = sock
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned to the validated public IP with original-host SNI verification."""
+
+    def connect(self) -> None:
+        port = self.port or 443
+        pinned_ip = _resolve_pinned_public_ip(self.host, port)
+        sock = socket.create_connection((pinned_ip, port), self.timeout, self.source_address)
+        if getattr(self, "_tunnel_host", None):
+            self.sock = sock
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PinnedHTTPConnection, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, context: ssl.SSLContext | None = None) -> None:
+        super().__init__(context=context or _TLS_CONTEXT)
+
+    def https_open(self, req):
+        return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
+
+
+def build_safe_opener(max_redirects: int = _MAX_REDIRECTS) -> urllib.request.OpenerDirector:
+    """Build an SSRF-safe urllib opener with redirect validation and DNS-pinned sockets."""
+    opener = urllib.request.build_opener(
+        _SafeRedirectHandler(),
+        _PinnedHTTPHandler(),
+        _PinnedHTTPSHandler(_TLS_CONTEXT),
+    )
+    opener.max_redirections = max_redirects
+    return opener
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Validate every redirect hop against SSRF rules before following."""
 
@@ -603,8 +745,7 @@ def resolve_google_news_url(
         logger.warning("Blocked unsafe Google News URL: %s", article_url)
         return None
 
-    opener = urllib.request.build_opener(_SafeRedirectHandler())
-    opener.max_redirections = _MAX_REDIRECTS
+    opener = build_safe_opener(max_redirects=_MAX_REDIRECTS)
     page_req = urllib.request.Request(
         article_url,
         headers={
@@ -632,6 +773,11 @@ def resolve_google_news_url(
                 return None
 
             raw_bytes = resp.read(_MAX_GNEWS_HTML_BYTES)
+            raw_bytes = safe_decompress_bytes(
+                raw_bytes,
+                resp.headers.get("Content-Encoding"),
+                _MAX_GNEWS_HTML_BYTES,
+            )
             html_text = raw_bytes.decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         logger.warning(
@@ -775,8 +921,7 @@ def fetch_opengraph_image(
         _mark_negative_cache(article_url)
         return None
 
-    opener = urllib.request.build_opener(_SafeRedirectHandler())
-    opener.max_redirections = _MAX_REDIRECTS
+    opener = build_safe_opener(max_redirects=_MAX_REDIRECTS)
     request = urllib.request.Request(
         target_url,
         headers={
@@ -813,12 +958,8 @@ def fetch_opengraph_image(
                 return None
 
             raw_bytes = response.read(_MAX_HTML_BYTES)
-            content_encoding = (response.headers.get("Content-Encoding") or "").lower()
-            if "gzip" in content_encoding:
-                try:
-                    raw_bytes = gzip.decompress(raw_bytes)[:_MAX_HTML_BYTES]
-                except Exception:
-                    pass
+            content_encoding = response.headers.get("Content-Encoding")
+            raw_bytes = safe_decompress_bytes(raw_bytes, content_encoding, _MAX_HTML_BYTES)
             charset = "utf-8"
             if hasattr(response.headers, "get_content_charset"):
                 charset = response.headers.get_content_charset() or "utf-8"

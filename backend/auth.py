@@ -7,9 +7,13 @@ import logging
 import os
 from pathlib import Path
 import secrets
+import ssl
 import threading
 import time
 from typing import Optional
+import urllib.error
+from urllib.parse import quote
+import urllib.request
 
 from dependencies import get_db
 from dotenv import load_dotenv
@@ -24,7 +28,12 @@ _PBKDF2_ALGORITHM = "sha256"
 _PBKDF2_ITERATIONS = 600_000
 _JWT_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
 _EPHEMERAL_FALLBACK_SECRET: Optional[str] = None
+_WARNED_WEAK_SECRET = False
 _API_KEY_ENC_PREFIX = "enc$v1$"
+_OAUTH_NO_PASSWORD_MARKER = "oauth_google$disabled_local_password"
+_GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
+_GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
+_GOOGLE_SSL_CONTEXT = ssl.create_default_context()
 _RATE_LIMIT_MAX_BUCKETS = 10_000
 _rate_limit_lock = threading.Lock()
 _rate_limit_buckets: dict[tuple[str, str], deque[float]] = {}
@@ -39,6 +48,13 @@ def _get_jwt_secret() -> str:
 
     configured = os.getenv("JWT_SECRET_KEY", "").strip()
     if configured:
+        global _WARNED_WEAK_SECRET
+        if len(configured) < 32 and not _WARNED_WEAK_SECRET:
+            _WARNED_WEAK_SECRET = True
+            logger.warning(
+                "Configured JWT_SECRET_KEY is shorter than 32 characters; use a strong "
+                "random 256-bit secret before public deployment."
+            )
         return configured
 
     if _EPHEMERAL_FALLBACK_SECRET is None:
@@ -167,6 +183,106 @@ def verify_password(password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(actual, expected)
 
 
+def get_google_oauth_client_id() -> str:
+    """Return configured Google OAuth 2.0 Client ID from environment or backend/.env."""
+    if "GOOGLE_OAUTH_CLIENT_ID" not in os.environ:
+        load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
+    return os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+
+
+def _fetch_google_json(url: str, headers: Optional[dict[str, str]] = None) -> dict:
+    req = urllib.request.Request(url, headers=headers or {"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=8.0, context=_GOOGLE_SSL_CONTEXT) as resp:
+            raw = resp.read(65_536).decode("utf-8")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("Invalid Google verification payload.")
+        return data
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 401, 403):
+            raise ValueError("Invalid or expired Google credential.") from exc
+        raise RuntimeError(f"Google verification service returned HTTP {exc.code}.") from exc
+    except ValueError:
+        raise
+    except Exception as exc:
+        logger.warning("Google auth verification request failed: %s", exc)
+        raise RuntimeError("Failed to contact Google authentication servers.") from exc
+
+
+def _is_truthy_claim(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return False
+
+
+def verify_google_auth_tokens(
+    *,
+    credential: Optional[str] = None,
+    access_token: Optional[str] = None,
+) -> dict[str, str]:
+    """Verify a Google ID token or OAuth access token and return verified {email, name, sub}."""
+    client_id = get_google_oauth_client_id()
+    if not client_id:
+        raise RuntimeError(
+            "Google Sign-In is not configured on the server (set GOOGLE_OAUTH_CLIENT_ID in backend/.env)."
+        )
+
+    id_tok = credential.strip() if isinstance(credential, str) else ""
+    acc_tok = access_token.strip() if isinstance(access_token, str) else ""
+    if not id_tok and not acc_tok:
+        raise ValueError("Missing Google credential or access token.")
+
+    if id_tok:
+        info = _fetch_google_json(f"{_GOOGLE_TOKENINFO_URL}?id_token={quote(id_tok)}")
+        iss = str(info.get("iss") or "").strip()
+        if iss not in ("accounts.google.com", "https://accounts.google.com"):
+            raise ValueError("Invalid Google token issuer.")
+        aud = str(info.get("aud") or "").strip()
+        if aud != client_id:
+            raise ValueError("Google token audience mismatch.")
+        try:
+            exp_ts = int(info.get("exp") or 0)
+        except (TypeError, ValueError):
+            exp_ts = 0
+        if exp_ts <= int(time.time()):
+            raise ValueError("Google credential has expired.")
+        if not _is_truthy_claim(info.get("email_verified")):
+            raise ValueError("Google account email must be verified.")
+        email = str(info.get("email") or "").strip().lower()
+        if not email:
+            raise ValueError("Google credential did not include an email address.")
+        name = str(info.get("name") or "").strip() or email.split("@", 1)[0]
+        sub = str(info.get("sub") or "").strip()
+        return {"email": email, "name": name, "sub": sub}
+
+    token_info = _fetch_google_json(f"{_GOOGLE_TOKENINFO_URL}?access_token={quote(acc_tok)}")
+    aud = str(token_info.get("aud") or token_info.get("azp") or "").strip()
+    if aud != client_id:
+        raise ValueError("Google access token audience mismatch.")
+    try:
+        expires_in = int(token_info.get("expires_in") or 0)
+    except (TypeError, ValueError):
+        expires_in = 0
+    if expires_in <= 0:
+        raise ValueError("Google access token has expired.")
+
+    profile = _fetch_google_json(
+        _GOOGLE_USERINFO_URL,
+        headers={"Authorization": f"Bearer {acc_tok}", "Accept": "application/json"},
+    )
+    if not _is_truthy_claim(profile.get("email_verified")):
+        raise ValueError("Google account email must be verified.")
+    email = str(profile.get("email") or token_info.get("email") or "").strip().lower()
+    if not email:
+        raise ValueError("Google account did not return an email address.")
+    name = str(profile.get("name") or "").strip() or email.split("@", 1)[0]
+    sub = str(profile.get("sub") or token_info.get("sub") or "").strip()
+    return {"email": email, "name": name, "sub": sub}
+
+
 def create_access_token(user_id: int, email: str, expires_in: int = _JWT_TTL_SECONDS) -> str:
     """Create a signed HS256 JWT access token."""
     now = int(time.time())
@@ -205,8 +321,12 @@ def decode_access_token(token: str) -> dict:
     except Exception as exc:
         raise ValueError("Malformed token encoding.") from exc
 
-    if not isinstance(header, dict) or header.get("alg") != "HS256":
-        raise ValueError("Unsupported token algorithm.")
+    if (
+        not isinstance(header, dict)
+        or header.get("alg") != "HS256"
+        or header.get("typ") != "JWT"
+    ):
+        raise ValueError("Unsupported token algorithm or type.")
 
     expected_sig = hmac.new(
         _get_jwt_secret().encode("utf-8"),
@@ -217,7 +337,14 @@ def decode_access_token(token: str) -> dict:
     if not hmac.compare_digest(actual_sig, expected_sig):
         raise ValueError("Invalid token signature.")
 
-    exp = payload.get("exp") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid token payload.")
+
+    sub = payload.get("sub")
+    if not isinstance(sub, str) or not sub.isdigit() or int(sub) <= 0:
+        raise ValueError("Invalid token subject.")
+
+    exp = payload.get("exp")
     if not isinstance(exp, (int, float)) or int(time.time()) >= int(exp):
         raise ValueError("Token has expired.")
 

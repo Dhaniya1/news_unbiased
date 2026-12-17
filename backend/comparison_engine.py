@@ -16,6 +16,7 @@ from ai_analyzer import (
     _post_gemini_json_keepalive,
     fetch_article_text_for_analysis,
     get_active_gemini_model,
+    sanitize_prompt_text,
     strip_html_text,
 )
 from image_extractor import (
@@ -641,18 +642,18 @@ def generate_cross_publisher_comparison(
 
     article_blocks = [
         (
-            f"[PRIMARY ARTICLE | Publisher: {source_article.get('source') or 'Primary Source'} | "
+            f"[PRIMARY ARTICLE | Publisher: {sanitize_prompt_text(source_article.get('source')) or 'Primary Source'} | "
             f"Content Depth: {source_article.get('content_source') or 'rss_snippet'}]\n"
-            f"Headline: {source_article.get('title') or 'Untitled'}\n"
-            f"Content: {source_article.get('text_for_ai') or ''}"
+            f"Headline: {sanitize_prompt_text(source_article.get('title')) or 'Untitled'}\n"
+            f"Content: {sanitize_prompt_text(source_article.get('text_for_ai'))}"
         )
     ]
     for idx, art in enumerate(compared_articles, start=1):
         article_blocks.append(
-            f"[COMPARED ARTICLE #{idx} | Publisher: {art.get('source') or f'Publisher {idx}'} | "
+            f"[COMPARED ARTICLE #{idx} | Publisher: {sanitize_prompt_text(art.get('source')) or f'Publisher {idx}'} | "
             f"Content Depth: {art.get('content_source') or 'rss_snippet'}]\n"
-            f"Headline: {art.get('title') or 'Untitled'}\n"
-            f"Content: {art.get('text_for_ai') or ''}"
+            f"Headline: {sanitize_prompt_text(art.get('title')) or 'Untitled'}\n"
+            f"Content: {sanitize_prompt_text(art.get('text_for_ai'))}"
         )
 
     prompt = (
