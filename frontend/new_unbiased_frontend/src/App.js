@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Analytics } from '@vercel/analytics/react';
 import {
   analyzeArticle,
   authenticateWithGoogle,
@@ -1961,6 +1962,7 @@ function App() {
   const [filters, setFilters] = useState(readFiltersFromUrl);
   const [availablePublishers, setAvailablePublishers] = useState([]);
   const [availableCountries, setAvailableCountries] = useState([]);
+  const [correctedQuery, setCorrectedQuery] = useState(null);
   const filtersRef = useRef(filters);
   useEffect(() => {
     filtersRef.current = filters;
@@ -2393,6 +2395,7 @@ function App() {
     setActiveCategory(DEFAULT_CATEGORY_ID);
     setActiveQuery('Top Stories');
     setSkip(nextSkip);
+    setCorrectedQuery(null);
     setSelectedArticle(null);
     setAnalysisLoading(false);
     setAnalysisStatusText(null);
@@ -2495,6 +2498,7 @@ function App() {
     setActiveCategory(categoryId);
     setActiveQuery(displayName);
     setSkip(nextSkip);
+    setCorrectedQuery(null);
     setSelectedArticle(null);
     setAnalysisLoading(false);
     setAnalysisStatusText(null);
@@ -2595,6 +2599,7 @@ function App() {
     setActiveCategory(null);
     setActiveQuery(searchQuery);
     setSkip(nextSkip);
+    setCorrectedQuery(null);
     setSelectedArticle(null);
     setAnalysisLoading(false);
     setAnalysisStatusText(null);
@@ -2624,6 +2629,11 @@ function App() {
       if (Array.isArray(data.available_countries)) {
         setAvailableCountries(data.available_countries);
       }
+      setCorrectedQuery(
+        typeof data.corrected_query === 'string' && data.corrected_query.trim()
+          ? data.corrected_query.trim()
+          : null
+      );
       setHasSearched(true);
       setSearchRevision((prev) => prev + 1);
     } catch (err) {
@@ -4242,6 +4252,11 @@ function App() {
               <div className="results-bar">
                 <div className="results-heading-group">
                   <h1 className="results-heading">{activeQuery}</h1>
+                  {feedMode === 'search' && correctedQuery && (
+                    <span className="results-count">
+                      Showing results for &ldquo;{correctedQuery}&rdquo; (instead of &ldquo;{activeQuery}&rdquo;)
+                    </span>
+                  )}
                   <span className="results-count">
                     Showing {startItem}&ndash;{endItem} of {totalArticles} stories
                   </span>
@@ -4351,6 +4366,7 @@ function App() {
           onSuccess={handleAuthSuccess}
         />
       )}
+      <Analytics />
     </div>
   );
 }

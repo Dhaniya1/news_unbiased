@@ -5698,6 +5698,82 @@ class SecurityHardeningTests(unittest.TestCase):
         s_bad_range, _ = call_asgi_get("/homepage", {"date_range": "decade"})
         self.assertEqual((s_bad_country, s_bad_sort, s_bad_range), (422, 422, 422))
 
+    def test_fuzzy_search_typo_correction_and_direct_cache_matching(self):
+        from search_fuzzy import damerau_levenshtein, suggest_corrected_query
+        from main import _fetch_keyword_search_with_correction, _match_cached_direct_articles, _rss_feed_store
+
+        # Transposition counts as 1 edit
+        self.assertEqual(damerau_levenshtein("crickte", "cricket"), 1)
+        self.assertEqual(damerau_levenshtein("modih", "modi"), 1)
+
+        corpus = [
+            {"title": "PM Modi addresses Parliament on new budget", "content": "Economic policy speech."},
+            {"title": "Modi meets EU leaders in Brussels", "content": "Trade summit talks."},
+            {"title": "India cricket team wins test series", "content": "Strong bowling performance."},
+        ]
+
+        # Corrects common & corpus typos without rewriting valid words
+        self.assertEqual(suggest_corrected_query("modih", corpus), "modi")
+        self.assertEqual(suggest_corrected_query("crickte", corpus), "cricket")
+        self.assertEqual(suggest_corrected_query("artifical inteligense", corpus), "artificial intelligence")
+        self.assertEqual(suggest_corrected_query("bidget", corpus), "budget")
+        self.assertIsNone(suggest_corrected_query("modi", corpus))
+        self.assertIsNone(suggest_corrected_query("cricket", corpus))
+
+        # Fuzzy cached-feed matching catches "modih" directly without needing exact regex match
+        fuzzy_hits = _match_cached_direct_articles(
+            "modih",
+            corpus_items=[
+                {
+                    "title": "PM Modi addresses Parliament on new budget",
+                    "link": "https://www.thehindu.com/modi-1",
+                    "published": "2026-12-20T12:00:00Z",
+                    "content": "Speech in New Delhi.",
+                    "source": "The Hindu",
+                }
+            ],
+        )
+        self.assertEqual(len(fuzzy_hits), 1)
+        self.assertEqual(fuzzy_hits[0]["link"], "https://www.thehindu.com/modi-1")
+
+        # End-to-end _fetch_keyword_search_with_correction queries Bing with corrected term
+        _rss_feed_store.clear()
+        queried_urls = []
+
+        def fake_fetch(url):
+            queried_urls.append(url)
+            if "q=modi&" in url:
+                return (
+                    SimpleNamespace(
+                        entries=[
+                            {
+                                "title": "PM Modi visits Brussels",
+                                "link": "http://www.bing.com/news/apiclick.aspx?url=https%3A%2F%2Fwww.ndtv.com%2Fmodi-brussels",
+                                "published": "2026-12-20T14:00:00Z",
+                                "summary": "Official visit update.",
+                                "news_image": "http://www.bing.com/th?id=ONUT.modi1&pid=News",
+                                "news_source": "NDTV",
+                            }
+                        ],
+                        bozo=0,
+                    ),
+                    10.0,
+                    1.0,
+                )
+            return SimpleNamespace(entries=[], bozo=0), 10.0, 1.0
+
+        with patch("main._fetch_and_parse_rss", side_effect=fake_fetch), patch(
+            "main.is_valid_public_image_url", return_value=True
+        ):
+            items, _req, _parse, ok, corrected = _fetch_keyword_search_with_correction("modih")
+
+        self.assertTrue(ok)
+        self.assertEqual(corrected, "modi")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["link"], "https://www.ndtv.com/modi-brussels")
+        self.assertEqual(items[0]["img_url"], "https://www.bing.com/th?id=ONUT.modi1&pid=News")
+        self.assertTrue(any("q=modi&" in u for u in queried_urls))
+
 
 if __name__ == "__main__":
     unittest.main()

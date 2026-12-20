@@ -1,6 +1,12 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import App from './App';
 
+jest.mock(
+  '@vercel/analytics/react',
+  () => ({ Analytics: () => null }),
+  { virtual: true }
+);
+
 function jsonResponse(payload, { ok = true, status = 200 } = {}) {
   return {
     ok,

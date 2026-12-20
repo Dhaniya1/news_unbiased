@@ -142,6 +142,10 @@ from schemas import (
     SignupRequest,
     UserResponse,
 )
+from search_fuzzy import (
+    fuzzy_token_matches_words,
+    suggest_corrected_query,
+)
 from timeline_engine import (
     TIMELINE_VERSION,
     build_story_timeline_events,
@@ -1569,8 +1573,13 @@ _SEARCH_STOPWORDS = frozenset(
 )
 
 
-def _match_cached_direct_articles(query: str, max_results: int = 30) -> list[dict[str, Any]]:
-    """Find relevant articles already cached in memory across our direct publisher feeds."""
+def _match_cached_direct_articles(
+    query: str,
+    max_results: int = 30,
+    *,
+    corpus_items: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Find relevant articles already cached in memory across direct feeds, tolerating small typos."""
     raw_tokens = re.findall(r"[a-z0-9]+", (query or "").lower())
     meaningful = [t for t in raw_tokens if len(t) >= 2 and t not in _SEARCH_STOPWORDS]
     if not meaningful:
@@ -1579,14 +1588,17 @@ def _match_cached_direct_articles(query: str, max_results: int = 30) -> list[dic
         return []
 
     unique_tokens = list(dict.fromkeys(meaningful))[:6]
-    patterns = [re.compile(rf"\b{re.escape(tok)}\b", re.IGNORECASE) for tok in unique_tokens]
-    required_hits = len(patterns) if len(patterns) <= 3 else max(2, (len(patterns) * 2 + 2) // 3)
+    required_hits = len(unique_tokens) if len(unique_tokens) <= 3 else max(2, (len(unique_tokens) * 2 + 2) // 3)
 
-    all_cached = _rss_feed_store.get_items_for_feeds([f.id for f in DIRECT_FEED_REGISTRY])
+    all_cached = (
+        corpus_items
+        if corpus_items is not None
+        else _rss_feed_store.get_items_for_feeds([f.id for f in DIRECT_FEED_REGISTRY])
+    )
     if not all_cached:
         return []
 
-    scored: list[tuple[int, float, dict[str, Any]]] = []
+    scored: list[tuple[float, float, dict[str, Any]]] = []
     seen_canonicals: set[str] = set()
     for item in all_cached:
         link = (item.get("link") or "").strip()
@@ -1595,17 +1607,23 @@ def _match_cached_direct_articles(query: str, max_results: int = 30) -> list[dic
         canonical = canonicalize_article_url(link) or link
         if canonical in seen_canonicals:
             continue
-        title_text = item.get("title") or ""
-        snippet_text = item.get("content") or ""
+        title_words = set(re.findall(r"[a-z0-9]+", (item.get("title") or "").lower()))
+        snippet_words = set(re.findall(r"[a-z0-9]+", (item.get("content") or "")[:400].lower()))
         hits = 0
-        score = 0
-        for pat in patterns:
-            if pat.search(title_text):
+        score = 0.0
+        for tok in unique_tokens:
+            if tok in title_words:
                 hits += 1
-                score += 3
-            elif pat.search(snippet_text):
+                score += 3.0
+            elif tok in snippet_words:
                 hits += 1
-                score += 1
+                score += 1.0
+            elif fuzzy_token_matches_words(tok, title_words):
+                hits += 1
+                score += 2.0
+            elif fuzzy_token_matches_words(tok, snippet_words):
+                hits += 1
+                score += 0.7
         if hits < required_hits:
             continue
         seen_canonicals.add(canonical)
@@ -1619,67 +1637,122 @@ def _build_bing_news_rss_url(query: str) -> str:
     return f"https://www.bing.com/news/search?q={quote(query)}&format=rss&setlang=en"
 
 
-def _fetch_keyword_search_items(query: str) -> tuple[list[dict[str, Any]], float, float, bool]:
-    """Fetch keyword search results using Bing News RSS + cached direct feeds (Google News fallback).
+def _merge_search_item_lists(*lists: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen_canonicals: set[str] = set()
+    seen_headlines: set[str] = set()
+    for items in lists:
+        for item in items:
+            link = (item.get("link") or "").strip()
+            if not link:
+                continue
+            canonical = canonicalize_article_url(link) or link
+            if canonical in seen_canonicals:
+                continue
+            norm_title = normalize_headline_for_dedup(item.get("title") or "")
+            if norm_title and norm_title in seen_headlines:
+                continue
+            seen_canonicals.add(canonical)
+            if norm_title:
+                seen_headlines.add(norm_title)
+            merged.append(item)
+    return merged
 
-    Returns (items, request_ms, parse_ms, succeeded).
-    """
-    bing_url = _build_bing_news_rss_url(query)
+
+def _fetch_keyword_search_with_correction(
+    query: str,
+) -> tuple[list[dict[str, Any]], float, float, bool, str | None]:
+    """Fetch typo-tolerant keyword search results using Bing News RSS + cached direct feeds."""
+    all_cached = _rss_feed_store.get_items_for_feeds([f.id for f in DIRECT_FEED_REGISTRY])
+    suggested = suggest_corrected_query(query, all_cached)
+    used_correction: str | None = None
+
     bing_items: list[dict[str, Any]] = []
+    corrected_bing_items: list[dict[str, Any]] = []
     req_ms = 0.0
     parse_ms = 0.0
 
-    bing_feed, req_ms, parse_ms = _fetch_and_parse_rss(bing_url)
+    # When a clear typo is detected (e.g. "modih" -> "modi"), fetch the corrected query too.
+    bing_feed, req_ms, parse_ms = _fetch_and_parse_rss(_build_bing_news_rss_url(query))
     bing_entries = list(_entry_get(bing_feed, "entries", []) or [])
     if bing_entries:
         bing_items = _prepare_rss_articles(bing_entries)
 
-    direct_matches = _match_cached_direct_articles(query)
+    if suggested:
+        c_feed, c_req_ms, c_parse_ms = _fetch_and_parse_rss(_build_bing_news_rss_url(suggested))
+        c_entries = list(_entry_get(c_feed, "entries", []) or [])
+        req_ms = max(req_ms, c_req_ms)
+        parse_ms += c_parse_ms
+        if c_entries:
+            corrected_bing_items = _prepare_rss_articles(c_entries)
+            # Only surface the correction when it actually produced more/better coverage.
+            if len(bing_items) < 5 or len(corrected_bing_items) > len(bing_items):
+                used_correction = suggested
 
-    merged: list[dict[str, Any]] = []
-    seen_canonicals: set[str] = set()
-    seen_headlines: set[str] = set()
-    for item in [*direct_matches, *bing_items]:
-        link = (item.get("link") or "").strip()
-        if not link:
-            continue
-        canonical = canonicalize_article_url(link) or link
-        if canonical in seen_canonicals:
-            continue
-        norm_title = normalize_headline_for_dedup(item.get("title") or "")
-        if norm_title and norm_title in seen_headlines:
-            continue
-        seen_canonicals.add(canonical)
-        if norm_title:
-            seen_headlines.add(norm_title)
-        merged.append(item)
+    direct_matches = _match_cached_direct_articles(query, corpus_items=all_cached)
+    corrected_direct = (
+        _match_cached_direct_articles(suggested, corpus_items=all_cached)
+        if suggested
+        else []
+    )
+    if suggested and corrected_direct and not used_correction:
+        if len(bing_items) < 5:
+            used_correction = suggested
+
+    merged = _merge_search_item_lists(
+        corrected_direct if used_correction else direct_matches,
+        direct_matches if used_correction else corrected_direct,
+        corrected_bing_items if used_correction else bing_items,
+        bing_items if used_correction else corrected_bing_items,
+    )
 
     if merged:
         merged.sort(
             key=lambda item: _published_sort_timestamp(item.get("published")),
             reverse=True,
         )
-        return merged, req_ms, parse_ms, True
+        return merged, req_ms, parse_ms, True, used_correction
 
-    # Fallback to Google News RSS only when Bing News RSS and cached direct feeds return nothing.
-    gnews_url = f"https://news.google.com/rss/search?q={quote(query)}"
+    # Fallback to Google News RSS (using corrected query if available) only when nothing matched.
+    fallback_query = suggested or query
+    gnews_url = f"https://news.google.com/rss/search?q={quote(fallback_query)}"
     g_feed, g_req_ms, g_parse_ms = _fetch_and_parse_rss(gnews_url)
     g_entries = list(_entry_get(g_feed, "entries", []) or [])
     g_bozo = bool(_entry_get(g_feed, "bozo", False))
     total_req_ms = max(req_ms, g_req_ms)
     total_parse_ms = parse_ms + g_parse_ms
     if g_bozo and not g_entries:
-        return [], total_req_ms, total_parse_ms, False
-    return _prepare_rss_articles(g_entries), total_req_ms, total_parse_ms, True
+        return [], total_req_ms, total_parse_ms, False, None
+    return (
+        _prepare_rss_articles(g_entries),
+        total_req_ms,
+        total_parse_ms,
+        True,
+        suggested if suggested else None,
+    )
+
+
+def _fetch_keyword_search_items(query: str) -> tuple[list[dict[str, Any]], float, float, bool]:
+    """Backwards-compatible 4-tuple wrapper around _fetch_keyword_search_with_correction."""
+    items, req_ms, parse_ms, ok, _corrected = _fetch_keyword_search_with_correction(query)
+    return items, req_ms, parse_ms, ok
+
+
+_search_corrections_cache: dict[str, str | None] = {}
+_search_corrections_lock = threading.Lock()
 
 
 def _refresh_keyword_search_sync(cache_key: str, query: str) -> tuple[bool, float, float]:
     try:
-        items, req_ms, parse_ms, ok = _fetch_keyword_search_items(query)
+        items, req_ms, parse_ms, ok, corrected = _fetch_keyword_search_with_correction(query)
         if not ok:
             _rss_feed_cache.mark_refresh_failed(cache_key, "Keyword search RSS failed")
             return False, req_ms, parse_ms
         _rss_feed_cache.set_items(cache_key, items)
+        with _search_corrections_lock:
+            if len(_search_corrections_cache) >= _RSS_CACHE_MAX_SIZE * 2:
+                _search_corrections_cache.clear()
+            _search_corrections_cache[cache_key] = corrected
         missing_links = [
             item["link"]
             for item in items
@@ -1822,6 +1895,8 @@ def search(
             rss_parse_ms,
             total_ms,
         )
+        with _search_corrections_lock:
+            corrected_query = _search_corrections_cache.get(cache_key)
         return {
             "query": cleaned_query,
             "new_articles_saved": 0,
@@ -1835,6 +1910,7 @@ def search(
             "available_publishers": available_publishers,
             "available_countries": available_countries,
             "filters_applied": _serialize_filters_applied(filters),
+            "corrected_query": corrected_query,
         }
 
     # Resilience fallback: if RSS fails and cache is cold, fall back to saved DB articles.

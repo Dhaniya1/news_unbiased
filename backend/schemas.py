@@ -37,6 +37,7 @@ class SearchResponse(BaseModel):
     available_publishers: list[str] = Field(default_factory=list)
     available_countries: list[str] = Field(default_factory=list)
     filters_applied: Optional[dict] = None
+    corrected_query: Optional[str] = None
 
 
 class CategoryItem(BaseModel):
