@@ -4903,6 +4903,340 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertNotIn("</evidence_sources>", cleaned)
         self.assertNotIn("\x00", cleaned)
 
+    def test_expanded_direct_feed_registry_integrity_and_category_coverage(self):
+        from categories import (
+            DIRECT_FEED_REGISTRY,
+            get_category_feeds,
+            get_homepage_feeds,
+            get_refresh_interval,
+        )
+
+        # Target 30-50 active verified feeds
+        self.assertGreaterEqual(len(DIRECT_FEED_REGISTRY), 30)
+        self.assertLessEqual(len(DIRECT_FEED_REGISTRY), 50)
+
+        # Unique IDs and unique URLs
+        ids = [f.id for f in DIRECT_FEED_REGISTRY]
+        urls = [f.url for f in DIRECT_FEED_REGISTRY]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(len(urls), len(set(urls)))
+
+        # No broken/empty/discontinued URLs
+        banned_substrings = (
+            "NdtvNews-TopStories",
+            "NDTV-Business",
+            "deccanherald.com/rss-internal",
+            "feeds.newscientist.com",
+            "livemint.com/rss/homepage",
+            "indiatoday.in/rss/1206584",
+            "feeds.npr.org/1012/rss.xml",
+            "news.google.com",
+        )
+        for feed in DIRECT_FEED_REGISTRY:
+            self.assertTrue(feed.url.startswith("https://"))
+            for banned in banned_substrings:
+                self.assertNotIn(banned, feed.url)
+
+        # Homepage has diverse Indian and international publishers
+        hp_feeds = get_homepage_feeds()
+        self.assertGreaterEqual(len(hp_feeds), 8)
+        hp_regions = {f.region for f in hp_feeds}
+        self.assertIn("IN", hp_regions)
+        self.assertTrue(bool(hp_regions - {"IN"}))
+
+        # All 12 categories have >= 3 distinct publishers
+        self.assertEqual(len(CATEGORIES), 12)
+        for cat in CATEGORIES:
+            cat_feeds = get_category_feeds(cat.id)
+            publishers = {f.publisher for f in cat_feeds}
+            self.assertGreaterEqual(
+                len(publishers),
+                3,
+                f"Category {cat.id} has only {len(publishers)} publishers: {publishers}",
+            )
+            self.assertEqual(len(cat.direct_rss_feeds), len(cat_feeds))
+
+        # Default configurable refresh tiers
+        self.assertEqual(get_refresh_interval("frequent"), 300.0)
+        self.assertEqual(get_refresh_interval("general"), 600.0)
+        self.assertEqual(get_refresh_interval("slow"), 1200.0)
+        with patch.dict(os.environ, {"RSS_REFRESH_FREQUENT_SECONDS": "180"}):
+            self.assertEqual(get_refresh_interval("frequent"), 180.0)
+
+    def test_feed_store_scheduling_single_flight_304_and_backoff(self):
+        from rss_cache import InMemoryFeedStore
+
+        store = InMemoryFeedStore(
+            max_feeds=10,
+            max_items_per_feed=5,
+            base_backoff_seconds=60.0,
+            max_backoff_seconds=240.0,
+        )
+        url = "https://example.com/feed.xml"
+        # Cold feed is due; single-flight allows only one claimant
+        self.assertTrue(store.is_due("pub1", now=100.0))
+        self.assertTrue(store.try_claim_refresh("pub1", url, now=100.0))
+        self.assertFalse(store.try_claim_refresh("pub1", url, now=100.0))
+        self.assertFalse(store.is_due("pub1", now=100.0))
+
+        # Record 200 success with validators; capped at max_items_per_feed
+        items = [{"title": f"Story {i}", "link": f"https://example.com/{i}"} for i in range(8)]
+        store.record_success(
+            "pub1",
+            url,
+            items,
+            refresh_interval=300.0,
+            etag='"abc-123"',
+            last_modified="Mon, 01 Dec 2026 00:00:00 GMT",
+            byte_size=12345,
+            now=100.0,
+        )
+        self.assertEqual(len(store.get_items("pub1")), 5)
+        self.assertFalse(store.is_due("pub1", now=200.0))
+        self.assertTrue(store.is_due("pub1", now=400.0))
+        self.assertEqual(
+            store.get_conditional_headers("pub1"),
+            {
+                "If-None-Match": '"abc-123"',
+                "If-Modified-Since": "Mon, 01 Dec 2026 00:00:00 GMT",
+            },
+        )
+
+        # HTTP 304 preserves cached items and advances next_refresh_at
+        self.assertTrue(store.try_claim_refresh("pub1", url, now=400.0))
+        store.record_not_modified("pub1", refresh_interval=300.0, now=400.0)
+        state = store.get_state("pub1")
+        self.assertEqual(state.last_status, 304)
+        self.assertTrue(state.supports_304)
+        self.assertEqual(len(state.items), 5)
+        self.assertEqual(state.consecutive_failures, 0)
+        self.assertFalse(store.is_due("pub1", now=500.0))
+
+        # Exponential backoff preserves stale cached items
+        b1 = store.record_failure("pub1", url, "timeout", status_code=504, now=700.0)
+        b2 = store.record_failure("pub1", url, "timeout", status_code=504, now=760.0)
+        b3 = store.record_failure("pub1", url, "timeout", status_code=504, now=880.0)
+        b4 = store.record_failure("pub1", url, "timeout", status_code=504, now=1120.0)
+        self.assertEqual((b1, b2, b3, b4), (60.0, 120.0, 240.0, 240.0))
+        self.assertEqual(len(store.get_items("pub1")), 5)
+
+        # Subsequent success resets backoff
+        store.record_success("pub1", url, items[:2], refresh_interval=300.0, now=1400.0)
+        self.assertEqual(store.get_state("pub1").consecutive_failures, 0)
+        self.assertEqual(len(store.get_items("pub1")), 2)
+
+    def test_conditional_http_304_timeout_diversity_and_no_batchexecute(self):
+        import io
+        import urllib.error
+        from categories import FeedConfig
+        from main import (
+            _ConditionalRSSResult,
+            _diversify_by_publisher,
+            _fetch_and_merge_feed_configs,
+            _fetch_rss_conditional,
+            _rss_feed_store,
+        )
+
+        # 1. Mocked HTTP 304 via HTTPError preserves items and skips XML parsing
+        captured_headers = {}
+
+        def fake_urlopen_304(req, timeout=6.0):
+            captured_headers.update({k.lower(): v for k, v in req.header_items()})
+            raise urllib.error.HTTPError(
+                req.full_url, 304, "Not Modified", {"ETag": '"v2"'}, io.BytesIO(b"")
+            )
+
+        with patch("main.is_safe_fetch_url", return_value=True), patch(
+            "main.urllib.request.urlopen", side_effect=fake_urlopen_304
+        ):
+            res_304 = _fetch_rss_conditional(
+                "https://publisher.example.com/rss.xml",
+                conditional_headers={
+                    "If-None-Match": '"v1"',
+                    "If-Modified-Since": "Sun, 20 Dec 2026 00:00:00 GMT",
+                },
+            )
+        self.assertTrue(res_304.not_modified)
+        self.assertEqual(res_304.status_code, 304)
+        self.assertIsNone(res_304.feed)
+        self.assertEqual(res_304.byte_size, 0)
+        self.assertEqual(res_304.parse_ms, 0.0)
+        self.assertEqual(res_304.etag, '"v2"')
+        self.assertEqual(captured_headers.get("if-none-match"), '"v1"')
+        self.assertEqual(
+            captured_headers.get("if-modified-since"), "Sun, 20 Dec 2026 00:00:00 GMT"
+        )
+
+        # 2. Publisher diversity prevents one publisher from dominating page 1
+        flood_items = [
+            {
+                "title": f"PubA {i}",
+                "link": f"https://puba.example.com/{i}",
+                "source": "PubA",
+                "published": f"2026-12-20T12:{59 - i:02d}:00Z",
+            }
+            for i in range(6)
+        ] + [
+            {
+                "title": f"PubB {i}",
+                "link": f"https://pubb.example.com/{i}",
+                "source": "PubB",
+                "published": f"2026-12-20T11:{59 - i:02d}:00Z",
+            }
+            for i in range(3)
+        ] + [
+            {
+                "title": f"PubC {i}",
+                "link": f"https://pubc.example.com/{i}",
+                "source": "PubC",
+                "published": f"2026-12-20T10:{59 - i:02d}:00Z",
+            }
+            for i in range(3)
+        ]
+        diversified = _diversify_by_publisher(
+            flood_items, max_per_publisher_per_window=2, window_size=6
+        )
+        self.assertEqual(len(diversified), len(flood_items))
+        first_window_sources = [x["source"] for x in diversified[:6]]
+        self.assertEqual(first_window_sources.count("PubA"), 2)
+        self.assertEqual(first_window_sources.count("PubB"), 2)
+        self.assertEqual(first_window_sources.count("PubC"), 2)
+
+        # 3. Direct refresh handles 200, 304, failure isolation, cache reuse, and zero batchexecute
+        _rss_feed_store.clear()
+        f1 = FeedConfig("t_f1", "BBC News", "https://bbc.example/rss", "UK", ("world",), "frequent", True)
+        f2 = FeedConfig("t_f2", "The Hindu", "https://hindu.example/rss", "IN", ("india",), "general", True)
+        f3 = FeedConfig("t_f3", "Broken Pub", "https://broken.example/rss", "US", ("world",), "slow", True)
+        calls = {"t_f1": 0, "t_f2": 0, "t_f3": 0}
+
+        def fake_cond_fetch(url, conditional_headers=None, timeout=6.0):
+            if "bbc.example" in url:
+                calls["t_f1"] += 1
+                if conditional_headers and conditional_headers.get("If-None-Match") == '"e1"':
+                    return _ConditionalRSSResult(304, True, None, '"e1"', None, 0, 5.0, 0.0)
+                return _ConditionalRSSResult(
+                    200,
+                    False,
+                    SimpleNamespace(
+                        entries=[
+                            {
+                                "title": "BBC World Story",
+                                "link": "https://bbc.example/s1?utm_source=rss",
+                                "published": "2026-12-20T12:00:00Z",
+                                "summary": "Summary 1",
+                                "media_thumbnail": [{"url": "https://ichef.bbci.co.uk/s1.jpg"}],
+                            }
+                        ],
+                        bozo=0,
+                    ),
+                    '"e1"',
+                    None,
+                    1024,
+                    10.0,
+                    1.0,
+                )
+            if "hindu.example" in url:
+                calls["t_f2"] += 1
+                return _ConditionalRSSResult(
+                    200,
+                    False,
+                    SimpleNamespace(
+                        entries=[
+                            {
+                                "title": "Hindu Story",
+                                "link": "https://hindu.example/s2",
+                                "published": "2026-12-20T11:00:00Z",
+                                "summary": "Summary 2",
+                            }
+                        ],
+                        bozo=0,
+                    ),
+                    None,
+                    "Sun, 20 Dec 2026 11:00:00 GMT",
+                    2048,
+                    12.0,
+                    1.0,
+                )
+            calls["t_f3"] += 1
+            return _ConditionalRSSResult(503, False, None, None, None, 0, 8.0, 0.0, error="HTTP 503")
+
+        with patch("main._fetch_rss_conditional", side_effect=fake_cond_fetch), patch(
+            "image_extractor.resolve_google_news_urls_batch"
+        ) as mock_batch:
+            merged1, _, _ = _fetch_and_merge_feed_configs((f1, f2, f3))
+            # Immediate second call reuses cache with zero extra HTTP fetches
+            merged2, _, _ = _fetch_and_merge_feed_configs((f1, f2, f3))
+            # Forced refresh sends ETag and receives 304 for BBC while keeping its item
+            merged3, _, _ = _fetch_and_merge_feed_configs((f1,), force=True)
+            # When all direct feeds fail, _refresh_rss_feed_sync never triggers batchexecute
+            _rss_feed_store.clear()
+            with patch(
+                "main._fetch_rss_conditional",
+                return_value=_ConditionalRSSResult(500, False, None, None, None, 0, 5.0, 0.0, error="down"),
+            ):
+                ok_all_fail, _, _ = _refresh_rss_feed_sync(
+                    "__test_direct_fail__",
+                    "https://news.google.com/rss",
+                    feed_configs=(f3,),
+                )
+            mock_batch.assert_not_called()
+
+        self.assertEqual(len(merged1), 2)
+        self.assertEqual(len(merged2), 2)
+        self.assertEqual(calls, {"t_f1": 2, "t_f2": 1, "t_f3": 1})
+        self.assertEqual(len(merged3), 1)
+        self.assertEqual(merged3[0]["img_url"], "https://ichef.bbci.co.uk/s1.jpg")
+        self.assertEqual(_rss_feed_store.get_state("t_f1"), None)  # cleared above
+        self.assertFalse(ok_all_fail)
+
+        # 4. Bounded concurrency never exceeds _RSS_MAX_CONCURRENCY
+        import threading
+        from main import _RSS_MAX_CONCURRENCY, _refresh_due_direct_feeds
+
+        _rss_feed_store.clear()
+        many_feeds = tuple(
+            FeedConfig(f"conc_{i}", f"Pub {i}", f"https://pub{i}.example/rss", "INTL", ("world",), "general")
+            for i in range(12)
+        )
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+
+        def fake_slow_fetch(url, conditional_headers=None, timeout=6.0):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.03)
+            with lock:
+                active -= 1
+            return _ConditionalRSSResult(
+                200,
+                False,
+                SimpleNamespace(
+                    entries=[
+                        {
+                            "title": f"Item {url}",
+                            "link": f"{url}/item",
+                            "published": "2026-12-20T12:00:00Z",
+                            "summary": "Body",
+                        }
+                    ],
+                    bozo=0,
+                ),
+                None,
+                None,
+                512,
+                30.0,
+                1.0,
+            )
+
+        with patch("main._fetch_rss_conditional", side_effect=fake_slow_fetch):
+            _refresh_due_direct_feeds(many_feeds, force=True)
+        self.assertLessEqual(peak, _RSS_MAX_CONCURRENCY)
+        self.assertGreaterEqual(peak, 2)
+        _rss_feed_store.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

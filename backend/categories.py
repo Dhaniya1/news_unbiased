@@ -10,14 +10,483 @@ from rss_cache import canonicalize_article_url
 
 DEFAULT_CATEGORY_ID = "latest"
 
-HOMEPAGE_DIRECT_RSS_FEEDS: tuple[tuple[str, str], ...] = (
-    ("BBC News", "https://feeds.bbci.co.uk/news/world/rss.xml"),
-    ("The Guardian", "https://www.theguardian.com/international/rss"),
-    ("NDTV", "https://feeds.feedburner.com/NdtvNews-TopStories"),
-    ("The Hindu", "https://www.thehindu.com/feeder/default.rss"),
-    ("CNBC", "https://www.cnbc.com/id/100003114/device/rss/rss.html"),
-    ("TechCrunch", "https://techcrunch.com/feed/"),
+_DEFAULT_TIER_INTERVALS: dict[str, float] = {
+    "frequent": 300.0,  # 5 minutes
+    "general": 600.0,   # 10 minutes
+    "slow": 1200.0,     # 20 minutes
+}
+
+
+def get_refresh_interval(tier: str) -> float:
+    """Return configurable refresh interval in seconds for a feed cadence tier."""
+    normalized = (tier or "general").strip().lower()
+    env_map = {
+        "frequent": "RSS_REFRESH_FREQUENT_SECONDS",
+        "general": "RSS_REFRESH_GENERAL_SECONDS",
+        "slow": "RSS_REFRESH_SLOW_SECONDS",
+    }
+    default_val = _DEFAULT_TIER_INTERVALS.get(normalized, 600.0)
+    env_var = env_map.get(normalized)
+    if env_var:
+        raw = os.getenv(env_var, "").strip()
+        if raw:
+            try:
+                parsed = float(raw)
+                if parsed >= 30.0:
+                    return parsed
+            except ValueError:
+                pass
+    return default_val
+
+
+@dataclass(frozen=True)
+class FeedConfig:
+    id: str
+    publisher: str
+    url: str
+    region: str
+    categories: tuple[str, ...]
+    tier: str = "general"  # "frequent" | "general" | "slow"
+    homepage: bool = False
+
+    @property
+    def refresh_interval_seconds(self) -> float:
+        return get_refresh_interval(self.tier)
+
+
+# 49 live-verified active official publisher RSS feeds across 28 publishers.
+# Verified live against HTTP 200 with entries > 0; no broken/empty/discontinued URLs.
+DIRECT_FEED_REGISTRY: tuple[FeedConfig, ...] = (
+    # --- India & South Asia ---
+    FeedConfig(
+        id="ndtv_india",
+        publisher="NDTV",
+        url="https://feeds.feedburner.com/ndtvnews-india-news",
+        region="IN",
+        categories=("india", "politics"),
+        tier="frequent",
+        homepage=True,
+    ),
+    FeedConfig(
+        id="the_hindu_home",
+        publisher="The Hindu",
+        url="https://www.thehindu.com/feeder/default.rss",
+        region="IN",
+        categories=("india",),
+        tier="frequent",
+        homepage=True,
+    ),
+    FeedConfig(
+        id="the_hindu_national",
+        publisher="The Hindu",
+        url="https://www.thehindu.com/news/national/feeder/default.rss",
+        region="IN",
+        categories=("india", "politics", "education"),
+        tier="general",
+    ),
+    FeedConfig(
+        id="the_hindu_business",
+        publisher="The Hindu",
+        url="https://www.thehindu.com/business/feeder/default.rss",
+        region="IN",
+        categories=("business",),
+        tier="general",
+    ),
+    FeedConfig(
+        id="indian_express_home",
+        publisher="The Indian Express",
+        url="https://indianexpress.com/feed/",
+        region="IN",
+        categories=("india", "politics", "education"),
+        tier="general",
+        homepage=True,
+    ),
+    FeedConfig(
+        id="indian_express_business",
+        publisher="The Indian Express",
+        url="https://indianexpress.com/section/business/feed/",
+        region="IN",
+        categories=("business",),
+        tier="general",
+    ),
+    FeedConfig(
+        id="ht_india",
+        publisher="Hindustan Times",
+        url="https://www.hindustantimes.com/feeds/rss/india-news/rssfeed.xml",
+        region="IN",
+        categories=("india", "politics", "education"),
+        tier="general",
+    ),
+    FeedConfig(
+        id="ht_cricket",
+        publisher="Hindustan Times",
+        url="https://www.hindustantimes.com/feeds/rss/cricket/rssfeed.xml",
+        region="IN",
+        categories=("sports",),
+        tier="general",
+    ),
+    FeedConfig(
+        id="india_today_top",
+        publisher="India Today",
+        url="https://www.indiatoday.in/rss/1206577",
+        region="IN",
+        categories=("india", "politics", "entertainment"),
+        tier="frequent",
+        homepage=True,
+    ),
+    FeedConfig(
+        id="et_economy",
+        publisher="The Economic Times",
+        url="https://economictimes.indiatimes.com/news/economy/rssfeeds/1373380680.cms",
+        region="IN",
+        categories=("business", "india"),
+        tier="general",
+    ),
+    FeedConfig(
+        id="mint_markets",
+        publisher="Mint",
+        url="https://www.livemint.com/rss/markets",
+        region="IN",
+        categories=("business",),
+        tier="general",
+    ),
+    FeedConfig(
+        id="mint_politics",
+        publisher="Mint",
+        url="https://www.livemint.com/rss/politics",
+        region="IN",
+        categories=("politics", "india"),
+        tier="general",
+    ),
+    FeedConfig(
+        id="business_standard",
+        publisher="Business Standard",
+        url="https://www.business-standard.com/rss/home_page_top_stories.rss",
+        region="IN",
+        categories=("business", "india"),
+        tier="general",
+    ),
+    FeedConfig(
+        id="scroll_in",
+        publisher="Scroll.in",
+        url="https://feeds.feedburner.com/ScrollinArticles.rss",
+        region="IN",
+        categories=("india", "environment", "education", "lifestyle"),
+        tier="slow",
+    ),
+    FeedConfig(
+        id="firstpost_world",
+        publisher="Firstpost",
+        url="https://www.firstpost.com/commonfeeds/v1/mfp/rss/world.xml",
+        region="IN",
+        categories=("world", "politics", "environment"),
+        tier="slow",
+    ),
+    # --- International / UK / Europe / North America ---
+    FeedConfig(
+        id="bbc_world",
+        publisher="BBC News",
+        url="https://feeds.bbci.co.uk/news/world/rss.xml",
+        region="UK",
+        categories=("world",),
+        tier="frequent",
+        homepage=True,
+    ),
+    FeedConfig(
+        id="bbc_india",
+        publisher="BBC News",
+        url="https://feeds.bbci.co.uk/news/world/asia/india/rss.xml",
+        region="IN",
+        categories=("india", "world"),
+        tier="general",
+    ),
+    FeedConfig(
+        id="bbc_politics",
+        publisher="BBC News",
+        url="https://feeds.bbci.co.uk/news/politics/rss.xml",
+        region="UK",
+        categories=("politics",),
+        tier="general",
+    ),
+    FeedConfig(
+        id="bbc_tech",
+        publisher="BBC News",
+        url="https://feeds.bbci.co.uk/news/technology/rss.xml",
+        region="UK",
+        categories=("technology",),
+        tier="general",
+    ),
+    FeedConfig(
+        id="bbc_business",
+        publisher="BBC News",
+        url="https://feeds.bbci.co.uk/news/business/rss.xml",
+        region="UK",
+        categories=("business",),
+        tier="general",
+    ),
+    FeedConfig(
+        id="bbc_sci_env",
+        publisher="BBC News",
+        url="https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
+        region="UK",
+        categories=("science", "environment"),
+        tier="general",
+    ),
+    FeedConfig(
+        id="bbc_health",
+        publisher="BBC News",
+        url="https://feeds.bbci.co.uk/news/health/rss.xml",
+        region="UK",
+        categories=("health",),
+        tier="general",
+    ),
+    FeedConfig(
+        id="bbc_education",
+        publisher="BBC News",
+        url="https://feeds.bbci.co.uk/news/education/rss.xml",
+        region="UK",
+        categories=("education",),
+        tier="slow",
+    ),
+    FeedConfig(
+        id="bbc_entertainment",
+        publisher="BBC News",
+        url="https://feeds.bbci.co.uk/news/entertainment_and_arts/rss.xml",
+        region="UK",
+        categories=("entertainment", "lifestyle"),
+        tier="slow",
+    ),
+    FeedConfig(
+        id="bbc_sport",
+        publisher="BBC Sport",
+        url="https://feeds.bbci.co.uk/sport/rss.xml",
+        region="UK",
+        categories=("sports",),
+        tier="general",
+    ),
+    FeedConfig(
+        id="guardian_intl",
+        publisher="The Guardian",
+        url="https://www.theguardian.com/international/rss",
+        region="UK",
+        categories=("world",),
+        tier="general",
+        homepage=True,
+    ),
+    FeedConfig(
+        id="guardian_politics",
+        publisher="The Guardian",
+        url="https://www.theguardian.com/politics/rss",
+        region="UK",
+        categories=("politics",),
+        tier="general",
+    ),
+    FeedConfig(
+        id="guardian_env",
+        publisher="The Guardian",
+        url="https://www.theguardian.com/environment/rss",
+        region="UK",
+        categories=("environment", "science"),
+        tier="slow",
+    ),
+    FeedConfig(
+        id="guardian_edu",
+        publisher="The Guardian",
+        url="https://www.theguardian.com/education/rss",
+        region="UK",
+        categories=("education",),
+        tier="slow",
+    ),
+    FeedConfig(
+        id="guardian_lifestyle",
+        publisher="The Guardian",
+        url="https://www.theguardian.com/lifeandstyle/rss",
+        region="UK",
+        categories=("lifestyle", "entertainment"),
+        tier="slow",
+    ),
+    FeedConfig(
+        id="guardian_sport",
+        publisher="The Guardian",
+        url="https://www.theguardian.com/uk/sport/rss",
+        region="UK",
+        categories=("sports",),
+        tier="general",
+    ),
+    FeedConfig(
+        id="al_jazeera",
+        publisher="Al Jazeera",
+        url="https://www.aljazeera.com/xml/rss/all.xml",
+        region="INTL",
+        categories=("world", "politics"),
+        tier="frequent",
+        homepage=True,
+    ),
+    FeedConfig(
+        id="dw_en",
+        publisher="Deutsche Welle",
+        url="https://rss.dw.com/rdf/rss-en-all",
+        region="DE",
+        categories=("world", "science", "environment"),
+        tier="general",
+    ),
+    FeedConfig(
+        id="france24",
+        publisher="France 24",
+        url="https://www.france24.com/en/rss",
+        region="FR",
+        categories=("world",),
+        tier="general",
+        homepage=True,
+    ),
+    FeedConfig(
+        id="npr_news",
+        publisher="NPR",
+        url="https://feeds.npr.org/1001/rss.xml",
+        region="US",
+        categories=("world", "politics", "health"),
+        tier="general",
+    ),
+    FeedConfig(
+        id="npr_culture",
+        publisher="NPR",
+        url="https://feeds.npr.org/1008/rss.xml",
+        region="US",
+        categories=("entertainment", "lifestyle"),
+        tier="slow",
+    ),
+    FeedConfig(
+        id="cbc_world",
+        publisher="CBC News",
+        url="https://www.cbc.ca/webfeed/rss/rss-world",
+        region="CA",
+        categories=("world", "environment"),
+        tier="general",
+    ),
+    FeedConfig(
+        id="cbc_health",
+        publisher="CBC News",
+        url="https://www.cbc.ca/webfeed/rss/rss-health",
+        region="CA",
+        categories=("health",),
+        tier="slow",
+    ),
+    # --- Technology ---
+    FeedConfig(
+        id="techcrunch",
+        publisher="TechCrunch",
+        url="https://techcrunch.com/feed/",
+        region="US",
+        categories=("technology",),
+        tier="frequent",
+        homepage=True,
+    ),
+    FeedConfig(
+        id="ars_technica",
+        publisher="Ars Technica",
+        url="https://feeds.arstechnica.com/arstechnica/index",
+        region="US",
+        categories=("technology", "science"),
+        tier="general",
+    ),
+    FeedConfig(
+        id="wired",
+        publisher="Wired",
+        url="https://www.wired.com/feed/",
+        region="US",
+        categories=("technology", "science", "lifestyle"),
+        tier="general",
+    ),
+    FeedConfig(
+        id="engadget",
+        publisher="Engadget",
+        url="https://www.engadget.com/rss.xml",
+        region="US",
+        categories=("technology",),
+        tier="general",
+    ),
+    # --- Business ---
+    FeedConfig(
+        id="cnbc_top",
+        publisher="CNBC",
+        url="https://www.cnbc.com/id/100003114/device/rss/rss.html",
+        region="US",
+        categories=("business",),
+        tier="frequent",
+        homepage=True,
+    ),
+    FeedConfig(
+        id="marketwatch",
+        publisher="MarketWatch",
+        url="https://feeds.marketwatch.com/marketwatch/topstories",
+        region="US",
+        categories=("business",),
+        tier="frequent",
+    ),
+    FeedConfig(
+        id="fortune",
+        publisher="Fortune",
+        url="https://fortune.com/feed/",
+        region="US",
+        categories=("business",),
+        tier="slow",
+    ),
+    # --- Science, Health, Sports & Entertainment ---
+    FeedConfig(
+        id="sciencedaily_health",
+        publisher="ScienceDaily",
+        url="https://www.sciencedaily.com/rss/top/health.xml",
+        region="US",
+        categories=("health", "science"),
+        tier="slow",
+    ),
+    FeedConfig(
+        id="phys_org",
+        publisher="Phys.org",
+        url="https://phys.org/rss-feed/",
+        region="INTL",
+        categories=("science", "environment"),
+        tier="slow",
+    ),
+    FeedConfig(
+        id="espn",
+        publisher="ESPN",
+        url="https://www.espn.com/espn/rss/news",
+        region="US",
+        categories=("sports",),
+        tier="general",
+    ),
+    FeedConfig(
+        id="variety",
+        publisher="Variety",
+        url="https://variety.com/feed/",
+        region="US",
+        categories=("entertainment",),
+        tier="slow",
+    ),
 )
+
+_FEEDS_BY_ID: dict[str, FeedConfig] = {f.id: f for f in DIRECT_FEED_REGISTRY}
+
+
+def get_feed_by_id(feed_id: str) -> FeedConfig | None:
+    return _FEEDS_BY_ID.get(feed_id)
+
+
+def get_homepage_feeds() -> tuple[FeedConfig, ...]:
+    return tuple(f for f in DIRECT_FEED_REGISTRY if f.homepage)
+
+
+def get_category_feeds(category_id: str) -> tuple[FeedConfig, ...]:
+    normalized = (category_id or "").strip().lower()
+    return tuple(f for f in DIRECT_FEED_REGISTRY if normalized in f.categories)
+
+
+def _to_pairs(feeds: tuple[FeedConfig, ...]) -> tuple[tuple[str, str], ...]:
+    return tuple((f.publisher, f.url) for f in feeds)
+
+
+HOMEPAGE_DIRECT_RSS_FEEDS: tuple[tuple[str, str], ...] = _to_pairs(get_homepage_feeds())
 
 
 @dataclass(frozen=True)
@@ -45,11 +514,7 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "party", "mp", "mla", "governor", "court", "supreme court",
         ),
         exclude_keywords=("fantasy league", "box office", "celebrity wedding"),
-        direct_rss_feeds=(
-            ("The Guardian", "https://www.theguardian.com/politics/rss"),
-            ("BBC News", "https://feeds.bbci.co.uk/news/politics/rss.xml"),
-            ("The Hindu", "https://www.thehindu.com/news/national/feeder/default.rss"),
-        ),
+        direct_rss_feeds=_to_pairs(get_category_feeds("politics")),
     ),
     CategoryConfig(
         id="technology",
@@ -64,12 +529,7 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "laptop", "hardware", "quantum", "developer",
         ),
         exclude_keywords=("apple pie", "recipe", "horoscope"),
-        direct_rss_feeds=(
-            ("BBC News", "https://feeds.bbci.co.uk/news/technology/rss.xml"),
-            ("TechCrunch", "https://techcrunch.com/feed/"),
-            ("CNBC", "https://www.cnbc.com/id/19854910/device/rss/rss.html"),
-            ("The Guardian", "https://www.theguardian.com/technology/rss"),
-        ),
+        direct_rss_feeds=_to_pairs(get_category_feeds("technology")),
     ),
     CategoryConfig(
         id="business",
@@ -84,12 +544,7 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "fed", "rbi", "interest rate", "exports", "imports", "tariff",
         ),
         exclude_keywords=("sports highlights", "movie review"),
-        direct_rss_feeds=(
-            ("BBC News", "https://feeds.bbci.co.uk/news/business/rss.xml"),
-            ("CNBC", "https://www.cnbc.com/id/10001147/device/rss/rss.html"),
-            ("NDTV", "https://feeds.feedburner.com/NDTV-Business"),
-            ("The Hindu", "https://www.thehindu.com/business/feeder/default.rss"),
-        ),
+        direct_rss_feeds=_to_pairs(get_category_feeds("business")),
     ),
     CategoryConfig(
         id="science",
@@ -103,11 +558,7 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "fossil", "archaeology", "astronomy", "laboratory", "experiment", "ocean",
         ),
         exclude_keywords=("celebrity gossip", "stock dividend", "cricket score"),
-        direct_rss_feeds=(
-            ("BBC News", "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml"),
-            ("ScienceDaily", "https://www.sciencedaily.com/rss/top.xml"),
-            ("The Guardian", "https://www.theguardian.com/science/rss"),
-        ),
+        direct_rss_feeds=_to_pairs(get_category_feeds("science")),
     ),
     CategoryConfig(
         id="world",
@@ -120,12 +571,7 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "treaty", "foreign", "diplomatic", "diplomacy", "ceasefire", "sanctions",
             "border", "embassy", "bilateral", "refugee", "prime minister", "president",
         ),
-        direct_rss_feeds=(
-            ("BBC News", "https://feeds.bbci.co.uk/news/world/rss.xml"),
-            ("The Guardian", "https://www.theguardian.com/world/rss"),
-            ("CNBC", "https://www.cnbc.com/id/15839069/device/rss/rss.html"),
-            ("The Hindu", "https://www.thehindu.com/news/international/feeder/default.rss"),
-        ),
+        direct_rss_feeds=_to_pairs(get_category_feeds("world")),
     ),
     CategoryConfig(
         id="india",
@@ -139,11 +585,7 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "gujarat", "uttar pradesh", "bjp", "congress", "budget", "niti",
         ),
         region_override=("en-IN", "IN", "IN:en"),
-        direct_rss_feeds=(
-            ("NDTV", "https://feeds.feedburner.com/ndtvnews-india-news"),
-            ("The Hindu", "https://www.thehindu.com/news/national/feeder/default.rss"),
-            ("BBC News", "https://feeds.bbci.co.uk/news/world/asia/india/rss.xml"),
-        ),
+        direct_rss_feeds=_to_pairs(get_category_feeds("india")),
     ),
     CategoryConfig(
         id="sports",
@@ -157,11 +599,7 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "athlete", "coach", "medal", "grand slam", "stadium", "playoff", "test series",
         ),
         exclude_keywords=("stock exchange", "parliamentary vote"),
-        direct_rss_feeds=(
-            ("ESPN", "https://www.espn.com/espn/rss/news"),
-            ("The Guardian", "https://www.theguardian.com/uk/sport/rss"),
-            ("BBC Sport", "https://feeds.bbci.co.uk/sport/rss.xml"),
-        ),
+        direct_rss_feeds=_to_pairs(get_category_feeds("sports")),
     ),
     CategoryConfig(
         id="entertainment",
@@ -175,10 +613,7 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "tv", "celebrity", "festival", "trailer", "hollywood", "bollywood",
         ),
         exclude_keywords=("semiconductor", "central bank"),
-        direct_rss_feeds=(
-            ("The Guardian", "https://www.theguardian.com/culture/rss"),
-            ("BBC News", "https://feeds.bbci.co.uk/news/entertainment_and_arts/rss.xml"),
-        ),
+        direct_rss_feeds=_to_pairs(get_category_feeds("entertainment")),
     ),
     CategoryConfig(
         id="health",
@@ -192,11 +627,7 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "wellness", "therapy", "drug", "public health", "outbreak", "diagnosis",
         ),
         exclude_keywords=("stock rally", "world cup"),
-        direct_rss_feeds=(
-            ("BBC News", "https://feeds.bbci.co.uk/news/health/rss.xml"),
-            ("ScienceDaily", "https://www.sciencedaily.com/rss/top/health.xml"),
-            ("The Guardian", "https://www.theguardian.com/society/rss"),
-        ),
+        direct_rss_feeds=_to_pairs(get_category_feeds("health")),
     ),
     CategoryConfig(
         id="environment",
@@ -210,10 +641,7 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "conservation", "sustainability", "net zero", "plastic", "ecosystem", "cop",
         ),
         exclude_keywords=("political sitcom", "box office"),
-        direct_rss_feeds=(
-            ("The Guardian", "https://www.theguardian.com/environment/rss"),
-            ("BBC News", "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml"),
-        ),
+        direct_rss_feeds=_to_pairs(get_category_feeds("environment")),
     ),
     CategoryConfig(
         id="education",
@@ -227,10 +655,7 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "academic", "faculty", "tuition", "stem", "learning", "neet", "jee",
         ),
         exclude_keywords=("celebrity tour", "premier league"),
-        direct_rss_feeds=(
-            ("The Guardian", "https://www.theguardian.com/education/rss"),
-            ("BBC News", "https://feeds.bbci.co.uk/news/education/rss.xml"),
-        ),
+        direct_rss_feeds=_to_pairs(get_category_feeds("education")),
     ),
     CategoryConfig(
         id="lifestyle",
@@ -244,10 +669,7 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "art", "culture", "heritage", "coffee", "cooking", "habit",
         ),
         exclude_keywords=("missile", "central bank rate"),
-        direct_rss_feeds=(
-            ("The Guardian", "https://www.theguardian.com/lifeandstyle/rss"),
-            ("The Guardian Travel", "https://www.theguardian.com/travel/rss"),
-        ),
+        direct_rss_feeds=_to_pairs(get_category_feeds("lifestyle")),
     ),
 )
 

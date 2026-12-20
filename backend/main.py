@@ -9,8 +9,9 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -48,10 +49,14 @@ from auth import (
 )
 from categories import (
     DEFAULT_CATEGORY_ID,
+    DIRECT_FEED_REGISTRY,
     HOMEPAGE_DIRECT_RSS_FEEDS,
+    FeedConfig,
     build_category_rss_url,
     filter_category_articles,
     get_category_config,
+    get_category_feeds,
+    get_homepage_feeds,
     list_categories,
     score_category_article,
 )
@@ -96,7 +101,12 @@ from models import (
     AudioBriefing,
     User,
 )
-from rss_cache import InMemoryImageCache, InMemoryRSSCache, canonicalize_article_url
+from rss_cache import (
+    InMemoryFeedStore,
+    InMemoryImageCache,
+    InMemoryRSSCache,
+    canonicalize_article_url,
+)
 from schemas import (
     ApiKeyUpdateRequest,
     ArticleAnalysisResponse,
@@ -128,6 +138,16 @@ _USE_DIRECT_PUBLISHER_FEEDS = os.getenv(
 ).strip().lower() not in ("0", "false", "no")
 _RSS_CACHE_TTL_SECONDS = float(os.getenv("RSS_CACHE_TTL_SECONDS", "240"))
 _RSS_CACHE_MAX_SIZE = 200
+_RSS_MAX_CONCURRENCY = max(1, min(12, int(os.getenv("RSS_MAX_CONCURRENCY", "6"))))
+_RSS_FEED_TIMEOUT_SECONDS = max(
+    1.0, min(20.0, float(os.getenv("RSS_FEED_TIMEOUT_SECONDS", "6.0")))
+)
+_RSS_BATCH_TIMEOUT_SECONDS = max(
+    2.0, min(30.0, float(os.getenv("RSS_BATCH_TIMEOUT_SECONDS", "12.0")))
+)
+_RSS_SCHEDULER_TICK_SECONDS = max(
+    15.0, float(os.getenv("RSS_SCHEDULER_TICK_SECONDS", "60.0"))
+)
 _MAX_RSS_BYTES = 2 * 1024 * 1024
 _PENDING_STALE_SECONDS = 90.0
 
@@ -135,6 +155,7 @@ _rss_feed_cache = InMemoryRSSCache(
     ttl_seconds=_RSS_CACHE_TTL_SECONDS, max_entries=_RSS_CACHE_MAX_SIZE
 )
 _rss_query_cache = _rss_feed_cache
+_rss_feed_store = InMemoryFeedStore(max_feeds=200, max_items_per_feed=30)
 _rss_image_cache = InMemoryImageCache(max_size=1000)
 _rss_image_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="rss-img")
 _cold_fetch_locks: dict[str, threading.Lock] = {}
@@ -153,7 +174,9 @@ def _get_cold_fetch_lock(cache_key: str) -> threading.Lock:
 
 
 async def _periodic_homepage_refresh_loop() -> None:
-    """Periodically warm and refresh the local homepage RSS cache."""
+    """Periodically refresh due direct publisher feeds without thundering-herd bursts."""
+    homepage_feeds = get_homepage_feeds()
+    first_pass = True
     while True:
         try:
             await asyncio.to_thread(
@@ -162,12 +185,26 @@ async def _periodic_homepage_refresh_loop() -> None:
                 _HOMEPAGE_RSS_URL,
                 enrich_in_background=True,
                 direct_rss_feeds=HOMEPAGE_DIRECT_RSS_FEEDS,
+                feed_configs=homepage_feeds,
             )
+            if not first_pass:
+                # Refresh only due non-homepage category feeds on subsequent ticks so all
+                # 12 categories stay warm using conditional HTTP 304 checks.
+                due_other = tuple(
+                    f
+                    for f in DIRECT_FEED_REGISTRY
+                    if (not f.homepage) and _rss_feed_store.is_due(f.id)
+                )
+                if due_other:
+                    await asyncio.to_thread(
+                        _refresh_due_direct_feeds, due_other, False
+                    )
+            first_pass = False
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Unexpected error during periodic homepage RSS refresh")
-        await asyncio.sleep(_RSS_CACHE_TTL_SECONDS)
+        await asyncio.sleep(_RSS_SCHEDULER_TICK_SECONDS)
 
 
 @asynccontextmanager
@@ -486,6 +523,230 @@ def _prepare_rss_articles(
     return [pair[2] for pair in prepared]
 
 
+@dataclass
+class _ConditionalRSSResult:
+    status_code: int | None
+    not_modified: bool
+    feed: Any
+    etag: str | None
+    last_modified: str | None
+    byte_size: int
+    request_ms: float
+    parse_ms: float
+    error: str | None = None
+
+
+def _diversify_by_publisher(
+    items: list[dict[str, Any]],
+    *,
+    max_per_publisher_per_window: int = 2,
+    window_size: int = 15,
+) -> list[dict[str, Any]]:
+    """Keep newest-first ordering while preventing one publisher from dominating page 1."""
+    if len(items) <= max_per_publisher_per_window:
+        return list(items)
+
+    remaining = list(items)
+    diversified: list[dict[str, Any]] = []
+    max_per_pub = max(1, max_per_publisher_per_window)
+    win = max(max_per_pub, window_size)
+
+    while remaining:
+        counts: dict[str, int] = {}
+        deferred: list[dict[str, Any]] = []
+        picked_this_window = 0
+
+        for item in remaining:
+            if picked_this_window >= win:
+                deferred.append(item)
+                continue
+            pub_key = (item.get("source") or "").strip().lower() or "__unknown__"
+            if counts.get(pub_key, 0) < max_per_pub:
+                diversified.append(item)
+                counts[pub_key] = counts.get(pub_key, 0) + 1
+                picked_this_window += 1
+            else:
+                deferred.append(item)
+
+        if picked_this_window == 0:
+            # Remaining items are all from the same publisher(s); append them as-is.
+            diversified.extend(deferred)
+            break
+        remaining = deferred
+
+    return diversified
+
+
+def _refresh_single_direct_feed(
+    feed_cfg: FeedConfig,
+    *,
+    force: bool = False,
+) -> tuple[bool, float, float]:
+    """Fetch one publisher feed with single-flight, conditional HTTP, and failure backoff."""
+    if not _rss_feed_store.try_claim_refresh(
+        feed_cfg.id, feed_cfg.url, force=force
+    ):
+        return False, 0.0, 0.0
+
+    interval = feed_cfg.refresh_interval_seconds
+    cond_headers = _rss_feed_store.get_conditional_headers(feed_cfg.id)
+
+    try:
+        res = _fetch_rss_conditional(
+            feed_cfg.url,
+            conditional_headers=cond_headers,
+            timeout=_RSS_FEED_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        _rss_feed_store.record_failure(feed_cfg.id, feed_cfg.url, str(exc))
+        logger.warning("Direct RSS feed %s failed: %s", feed_cfg.id, exc)
+        return False, 0.0, 0.0
+
+    if res.not_modified:
+        _rss_feed_store.record_not_modified(
+            feed_cfg.id,
+            refresh_interval=interval,
+            etag=res.etag,
+            last_modified=res.last_modified,
+        )
+        return True, res.request_ms, 0.0
+
+    if res.error is not None or res.feed is None:
+        backoff = _rss_feed_store.record_failure(
+            feed_cfg.id,
+            feed_cfg.url,
+            res.error or "RSS fetch failed",
+            status_code=res.status_code,
+        )
+        logger.warning(
+            "Direct RSS feed %s failed (status=%s, backoff=%.0fs): %s",
+            feed_cfg.id,
+            res.status_code,
+            backoff,
+            res.error,
+        )
+        return False, res.request_ms, res.parse_ms
+
+    entries = list(_entry_get(res.feed, "entries", []) or [])
+    bozo = bool(_entry_get(res.feed, "bozo", False))
+    if not entries:
+        err_msg = str(_entry_get(res.feed, "bozo_exception") or "Empty RSS feed")
+        _rss_feed_store.record_failure(
+            feed_cfg.id,
+            feed_cfg.url,
+            err_msg,
+            status_code=res.status_code,
+        )
+        logger.warning(
+            "Direct RSS feed %s returned 0 entries (bozo=%s)", feed_cfg.id, bozo
+        )
+        return False, res.request_ms, res.parse_ms
+
+    items = _prepare_rss_articles(entries[:25], default_source=feed_cfg.publisher)
+    if not items:
+        _rss_feed_store.record_failure(
+            feed_cfg.id,
+            feed_cfg.url,
+            "No valid article entries in RSS feed",
+            status_code=res.status_code,
+        )
+        return False, res.request_ms, res.parse_ms
+
+    _rss_feed_store.record_success(
+        feed_cfg.id,
+        feed_cfg.url,
+        items,
+        refresh_interval=interval,
+        etag=res.etag,
+        last_modified=res.last_modified,
+        status_code=res.status_code or 200,
+        byte_size=res.byte_size,
+    )
+    return True, res.request_ms, res.parse_ms
+
+
+def _refresh_due_direct_feeds(
+    feeds: tuple[FeedConfig, ...],
+    force: bool = False,
+) -> tuple[float, float]:
+    """Refresh only due feeds with bounded concurrency and batch timeout isolation."""
+    due_feeds = [f for f in feeds if force or _rss_feed_store.is_due(f.id)]
+    if not due_feeds:
+        return 0.0, 0.0
+
+    max_workers = max(1, min(_RSS_MAX_CONCURRENCY, len(due_feeds)))
+    total_req_ms = 0.0
+    total_parse_ms = 0.0
+
+    pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="rss-feed")
+    futures = {
+        pool.submit(_refresh_single_direct_feed, cfg, force=force): cfg
+        for cfg in due_feeds
+    }
+    try:
+        for fut in as_completed(futures, timeout=_RSS_BATCH_TIMEOUT_SECONDS):
+            try:
+                _ok, req_ms, parse_ms = fut.result()
+                total_req_ms = max(total_req_ms, req_ms)
+                total_parse_ms += parse_ms
+            except Exception as exc:
+                cfg = futures[fut]
+                logger.warning("RSS worker error for %s: %s", cfg.id, exc)
+    except FuturesTimeoutError:
+        unfinished = [futures[f].id for f in futures if not f.done()]
+        logger.warning(
+            "Direct RSS batch hit %.1fs timeout; continuing with ready feeds (pending=%s)",
+            _RSS_BATCH_TIMEOUT_SECONDS,
+            unfinished,
+        )
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    return total_req_ms, total_parse_ms
+
+
+def _merge_dedup_and_diversify(
+    raw_items: list[dict[str, Any]],
+    filter_fn: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+) -> list[dict[str, Any]]:
+    seen_canonicals: set[str] = set()
+    merged: list[dict[str, Any]] = []
+    for item in raw_items:
+        link = (item.get("link") or "").strip()
+        if not link:
+            continue
+        canonical = canonicalize_article_url(link) or link
+        if canonical in seen_canonicals:
+            continue
+        seen_canonicals.add(canonical)
+        merged.append(item)
+
+    if filter_fn is not None:
+        merged = filter_fn(merged)
+
+    merged.sort(
+        key=lambda item: _published_sort_timestamp(item.get("published")),
+        reverse=True,
+    )
+    return _diversify_by_publisher(merged)
+
+
+def _fetch_and_merge_feed_configs(
+    feeds: tuple[FeedConfig, ...],
+    *,
+    filter_fn: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+    force: bool = False,
+) -> tuple[list[dict[str, Any]], float, float]:
+    """Refresh due publisher feeds, then merge all cached feed items with diversity balancing."""
+    if not feeds:
+        return [], 0.0, 0.0
+
+    req_ms, parse_ms = _refresh_due_direct_feeds(feeds, force=force)
+    raw_items = _rss_feed_store.get_items_for_feeds([f.id for f in feeds])
+    merged = _merge_dedup_and_diversify(raw_items, filter_fn=filter_fn)
+    return merged, req_ms, parse_ms
+
+
 def _fetch_and_merge_direct_feeds(
     feeds: tuple[tuple[str, str], ...],
 ) -> tuple[list[dict[str, Any]], float, float]:
@@ -493,34 +754,34 @@ def _fetch_and_merge_direct_feeds(
     if not feeds:
         return [], 0.0, 0.0
 
-    def _fetch_one(source_and_url: tuple[str, str]) -> tuple[list[dict[str, Any]], float, float]:
+    def _fetch_one(
+        source_and_url: tuple[str, str],
+    ) -> tuple[list[dict[str, Any]], float, float]:
         source_name, feed_url = source_and_url
         feed, req_ms, parse_ms = _fetch_and_parse_rss(feed_url)
         entries = list(_entry_get(feed, "entries", []) or [])
         if not entries:
             return [], req_ms, parse_ms
-        return _prepare_rss_articles(entries[:25], default_source=source_name), req_ms, parse_ms
+        return (
+            _prepare_rss_articles(entries[:25], default_source=source_name),
+            req_ms,
+            parse_ms,
+        )
 
-    merged: list[dict[str, Any]] = []
-    seen_canonicals: set[str] = set()
+    raw_items: list[dict[str, Any]] = []
     total_req_ms = 0.0
     total_parse_ms = 0.0
 
-    with ThreadPoolExecutor(max_workers=min(6, len(feeds))) as pool:
+    max_workers = max(1, min(_RSS_MAX_CONCURRENCY, len(feeds)))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
         results = list(pool.map(_fetch_one, feeds))
 
     for items, req_ms, parse_ms in results:
         total_req_ms = max(total_req_ms, req_ms)
         total_parse_ms += parse_ms
-        for item in items:
-            link = item.get("link") or ""
-            canonical = canonicalize_article_url(link) or link
-            if not link or canonical in seen_canonicals:
-                continue
-            seen_canonicals.add(canonical)
-            merged.append(item)
+        raw_items.extend(items)
 
-    merged.sort(key=lambda item: _published_sort_timestamp(item.get("published")), reverse=True)
+    merged = _merge_dedup_and_diversify(raw_items)
     return merged, total_req_ms, total_parse_ms
 
 
@@ -531,21 +792,38 @@ def _refresh_rss_feed_sync(
     enrich_in_background: bool = False,
     filter_fn: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
     direct_rss_feeds: tuple[tuple[str, str], ...] = (),
+    feed_configs: tuple[FeedConfig, ...] = (),
 ) -> tuple[bool, float, float]:
-    """Fetch and parse direct publisher RSS feeds (with Google News fallback); preserve stale data on error."""
+    """Fetch and parse direct publisher RSS feeds (with conditional HTTP 304); preserve stale data on error."""
     try:
         items: list[dict[str, Any]] = []
         request_ms = 0.0
         parse_ms = 0.0
         used_direct = False
-
-        if (
+        is_direct_mode = bool(
             _USE_DIRECT_PUBLISHER_FEEDS
-            and direct_rss_feeds
+            and (feed_configs or direct_rss_feeds)
             and getattr(feedparser.parse, "__module__", "") == "feedparser.api"
-        ):
-            items, request_ms, parse_ms = _fetch_and_merge_direct_feeds(direct_rss_feeds)
+        )
+
+        if is_direct_mode:
+            if feed_configs:
+                items, request_ms, parse_ms = _fetch_and_merge_feed_configs(
+                    feed_configs, filter_fn=filter_fn
+                )
+            else:
+                items, request_ms, parse_ms = _fetch_and_merge_direct_feeds(
+                    direct_rss_feeds
+                )
+                if filter_fn is not None and items:
+                    items = filter_fn(items)
             used_direct = bool(items)
+            if not used_direct:
+                # Never fall back to Google News batchexecute on homepage/category discovery.
+                _rss_feed_cache.mark_refresh_failed(
+                    cache_key, "All direct publisher feeds unavailable"
+                )
+                return False, request_ms, parse_ms
 
         if not used_direct:
             feed, request_ms, parse_ms = _fetch_and_parse_rss(rss_url)
@@ -554,7 +832,9 @@ def _refresh_rss_feed_sync(
 
             if bozo and not entries:
                 exc = _entry_get(feed, "bozo_exception")
-                logger.warning("RSS feed fetch/parse failed for key=%r: %s", cache_key, exc)
+                logger.warning(
+                    "RSS feed fetch/parse failed for key=%r: %s", cache_key, exc
+                )
                 _rss_feed_cache.mark_refresh_failed(
                     cache_key, str(exc or "RSS fetch failed")
                 )
@@ -593,6 +873,7 @@ def _get_feed_items_swr(
     background_tasks: BackgroundTasks,
     filter_fn: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
     direct_rss_feeds: tuple[tuple[str, str], ...] = (),
+    feed_configs: tuple[FeedConfig, ...] = (),
 ) -> tuple[list[dict[str, Any]], bool, bool, float, float]:
     """Return (items, cached, stale, rss_request_ms, rss_parse_ms) with SWR."""
     lookup = _rss_feed_cache.get(cache_key)
@@ -605,6 +886,7 @@ def _get_feed_items_swr(
                 enrich_in_background=True,
                 filter_fn=filter_fn,
                 direct_rss_feeds=direct_rss_feeds,
+                feed_configs=feed_configs,
             )
         return lookup.items, True, lookup.is_stale, 0.0, 0.0
 
@@ -618,6 +900,7 @@ def _get_feed_items_swr(
             rss_url,
             filter_fn=filter_fn,
             direct_rss_feeds=direct_rss_feeds,
+            feed_configs=feed_configs,
         )
         after = _rss_feed_cache.get(cache_key)
         if after is not None and after.items:
@@ -649,6 +932,7 @@ def _enrich_rss_images(session_factory: sessionmaker | None, links: list[str]) -
         _rss_image_cache.finish_link(link, img_url)
         if img_url:
             _rss_feed_cache.update_item_image(link, img_url)
+            _rss_feed_store.update_item_image(link, img_url)
 
     try:
         if getattr(fetch_opengraph_images_batch, "__module__", "") == "image_extractor":
@@ -666,6 +950,7 @@ def _enrich_rss_images(session_factory: sessionmaker | None, links: list[str]) -
                 _rss_image_cache.finish_link(link, img_url)
                 if img_url:
                     _rss_feed_cache.update_item_image(link, img_url)
+                    _rss_feed_store.update_item_image(link, img_url)
     finally:
         unsettled = [link for link in pending_links if link not in streamed_links]
         if unsettled:
@@ -714,6 +999,151 @@ def _overlay_cached_images(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return enriched
 
 
+def _fetch_rss_conditional(
+    rss_url: str,
+    conditional_headers: dict[str, str] | None = None,
+    timeout: float = _RSS_FEED_TIMEOUT_SECONDS,
+) -> _ConditionalRSSResult:
+    """Fetch RSS XML with ETag/Last-Modified support, HTTP 304 handling, and SSRF protection."""
+    if getattr(feedparser.parse, "__module__", "") != "feedparser.api":
+        feed, req_ms, parse_ms = _fetch_and_parse_rss(rss_url)
+        bozo = bool(_entry_get(feed, "bozo", False))
+        entries = list(_entry_get(feed, "entries", []) or [])
+        err = str(_entry_get(feed, "bozo_exception") or "RSS fetch failed") if (bozo and not entries) else None
+        return _ConditionalRSSResult(
+            status_code=None if err else 200,
+            not_modified=False,
+            feed=feed,
+            etag=None,
+            last_modified=None,
+            byte_size=0,
+            request_ms=req_ms,
+            parse_ms=parse_ms,
+            error=err,
+        )
+
+    if not is_safe_fetch_url(rss_url):
+        logger.warning("RSS HTTP request blocked for unsafe URL=%r", rss_url)
+        return _ConditionalRSSResult(
+            status_code=None,
+            not_modified=False,
+            feed=None,
+            etag=None,
+            last_modified=None,
+            byte_size=0,
+            request_ms=0.0,
+            parse_ms=0.0,
+            error=f"Blocked unsafe RSS URL: {rss_url}",
+        )
+
+    headers: dict[str, str] = {
+        "User-Agent": "Mozilla/5.0 (compatible; NewsUnbiasedBot/1.0)",
+        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.1",
+    }
+    if conditional_headers:
+        for k in ("If-None-Match", "If-Modified-Since"):
+            val = conditional_headers.get(k)
+            if isinstance(val, str) and val.strip():
+                headers[k] = val.strip()
+
+    t_req0 = time.perf_counter()
+    req = urllib.request.Request(rss_url, headers=headers)
+    try:
+        if getattr(urllib.request.urlopen, "__module__", "") != "urllib.request":
+            cm = urllib.request.urlopen(req, timeout=timeout)
+        else:
+            opener = build_safe_opener(max_redirects=5)
+            cm = opener.open(req, timeout=timeout)
+
+        with cm as resp:
+            status_code = int(getattr(resp, "status", None) or resp.getcode() or 200)
+            resp_headers = getattr(resp, "headers", None)
+            etag = resp_headers.get("ETag") if resp_headers else None
+            last_modified = resp_headers.get("Last-Modified") if resp_headers else None
+
+            if status_code == 304:
+                request_ms = (time.perf_counter() - t_req0) * 1000.0
+                return _ConditionalRSSResult(
+                    status_code=304,
+                    not_modified=True,
+                    feed=None,
+                    etag=etag,
+                    last_modified=last_modified,
+                    byte_size=0,
+                    request_ms=request_ms,
+                    parse_ms=0.0,
+                )
+
+            final_url = resp.geturl() or rss_url
+            if (
+                getattr(urllib.request.urlopen, "__module__", "") == "urllib.request"
+                and not is_safe_fetch_url(final_url)
+            ):
+                raise urllib.error.URLError(
+                    f"Blocked unsafe RSS redirect target: {final_url}"
+                )
+
+            raw_bytes = resp.read(_MAX_RSS_BYTES)
+            rss_bytes = safe_decompress_bytes(
+                raw_bytes,
+                resp_headers.get("Content-Encoding") if resp_headers else None,
+                _MAX_RSS_BYTES,
+            )
+        request_ms = (time.perf_counter() - t_req0) * 1000.0
+    except urllib.error.HTTPError as exc:
+        request_ms = (time.perf_counter() - t_req0) * 1000.0
+        exc_headers = getattr(exc, "headers", None)
+        if exc.code == 304:
+            return _ConditionalRSSResult(
+                status_code=304,
+                not_modified=True,
+                feed=None,
+                etag=exc_headers.get("ETag") if exc_headers else None,
+                last_modified=exc_headers.get("Last-Modified") if exc_headers else None,
+                byte_size=0,
+                request_ms=request_ms,
+                parse_ms=0.0,
+            )
+        return _ConditionalRSSResult(
+            status_code=int(exc.code),
+            not_modified=False,
+            feed=None,
+            etag=None,
+            last_modified=None,
+            byte_size=0,
+            request_ms=request_ms,
+            parse_ms=0.0,
+            error=f"HTTP {exc.code}: {exc.reason}",
+        )
+    except Exception as exc:
+        request_ms = (time.perf_counter() - t_req0) * 1000.0
+        return _ConditionalRSSResult(
+            status_code=None,
+            not_modified=False,
+            feed=None,
+            etag=None,
+            last_modified=None,
+            byte_size=0,
+            request_ms=request_ms,
+            parse_ms=0.0,
+            error=str(exc),
+        )
+
+    t_parse0 = time.perf_counter()
+    feed = feedparser.parse(rss_bytes)
+    parse_ms = (time.perf_counter() - t_parse0) * 1000.0
+    return _ConditionalRSSResult(
+        status_code=status_code,
+        not_modified=False,
+        feed=feed,
+        etag=etag,
+        last_modified=last_modified,
+        byte_size=len(raw_bytes),
+        request_ms=request_ms,
+        parse_ms=parse_ms,
+    )
+
+
 def _fetch_and_parse_rss(rss_url: str) -> tuple[Any, float, float]:
     """Fetch RSS XML and parse with feedparser, returning (feed, request_ms, parse_ms)."""
     if getattr(feedparser.parse, "__module__", "") != "feedparser.api":
@@ -722,58 +1152,19 @@ def _fetch_and_parse_rss(rss_url: str) -> tuple[Any, float, float]:
         parse_ms = (time.perf_counter() - t_parse0) * 1000.0
         return feed, 0.0, parse_ms
 
-    if not is_safe_fetch_url(rss_url):
-        err = ValueError(f"Blocked unsafe RSS URL: {rss_url}")
-        logger.warning("RSS HTTP request blocked for unsafe URL=%r", rss_url)
+    res = _fetch_rss_conditional(rss_url, timeout=10.0)
+    if res.error is not None or res.feed is None:
+        logger.warning(
+            "RSS HTTP request failed after %.1f ms: %s", res.request_ms, res.error
+        )
         return (
-            feedparser.FeedParserDict(entries=[], bozo=1, bozo_exception=err),
-            0.0,
+            feedparser.FeedParserDict(
+                entries=[], bozo=1, bozo_exception=RuntimeError(res.error or "RSS fetch failed")
+            ),
+            res.request_ms,
             0.0,
         )
-
-    t_req0 = time.perf_counter()
-    req = urllib.request.Request(rss_url, headers={"User-Agent": "Mozilla/5.0"})
-    try:
-        if getattr(urllib.request.urlopen, "__module__", "") != "urllib.request":
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
-                raw_bytes = resp.read(_MAX_RSS_BYTES)
-                rss_bytes = safe_decompress_bytes(
-                    raw_bytes,
-                    resp.headers.get("Content-Encoding")
-                    if getattr(resp, "headers", None)
-                    else None,
-                    _MAX_RSS_BYTES,
-                )
-        else:
-            opener = build_safe_opener(max_redirects=5)
-            with opener.open(req, timeout=10.0) as resp:
-                final_url = resp.geturl() or rss_url
-                if not is_safe_fetch_url(final_url):
-                    raise urllib.error.URLError(
-                        f"Blocked unsafe RSS redirect target: {final_url}"
-                    )
-                raw_bytes = resp.read(_MAX_RSS_BYTES)
-                rss_bytes = safe_decompress_bytes(
-                    raw_bytes,
-                    resp.headers.get("Content-Encoding")
-                    if getattr(resp, "headers", None)
-                    else None,
-                    _MAX_RSS_BYTES,
-                )
-        request_ms = (time.perf_counter() - t_req0) * 1000.0
-    except Exception as exc:
-        request_ms = (time.perf_counter() - t_req0) * 1000.0
-        logger.warning("RSS HTTP request failed after %.1f ms: %s", request_ms, exc)
-        return (
-            feedparser.FeedParserDict(entries=[], bozo=1, bozo_exception=exc),
-            request_ms,
-            0.0,
-        )
-
-    t_parse0 = time.perf_counter()
-    feed = feedparser.parse(rss_bytes)
-    parse_ms = (time.perf_counter() - t_parse0) * 1000.0
-    return feed, request_ms, parse_ms
+    return res.feed, res.request_ms, res.parse_ms
 
 
 def _schedule_rss_image_enrichment(
@@ -827,6 +1218,7 @@ def homepage(
         _HOMEPAGE_RSS_URL,
         background_tasks,
         direct_rss_feeds=HOMEPAGE_DIRECT_RSS_FEEDS,
+        feed_configs=get_homepage_feeds(),
     )
     page_items = _overlay_cached_images(all_items[skip : skip + limit])
     _schedule_rss_image_enrichment(background_tasks, db, page_items, all_items)
@@ -891,6 +1283,7 @@ def get_category_articles(
         background_tasks,
         filter_fn=lambda items: filter_category_articles(category_cfg, items),
         direct_rss_feeds=category_cfg.direct_rss_feeds,
+        feed_configs=get_category_feeds(category_cfg.id),
     )
 
     ordered_items = list(all_items)

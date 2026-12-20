@@ -273,3 +273,261 @@ class InMemoryImageCache:
         with self._lock:
             self._images.clear()
             self._in_flight.clear()
+
+
+@dataclass
+class FeedState:
+    feed_id: str
+    url: str
+    items: list[dict[str, Any]] = field(default_factory=list)
+    etag: str | None = None
+    last_modified: str | None = None
+    fetched_at: float | None = None
+    last_checked_at: float | None = None
+    next_refresh_at: float = 0.0
+    consecutive_failures: int = 0
+    refreshing: bool = False
+    last_status: int | None = None
+    last_bytes: int = 0
+    last_error: str | None = None
+    supports_304: bool = False
+
+
+class InMemoryFeedStore:
+    """Per-feed in-memory store supporting conditional HTTP headers, scheduling, and backoff.
+
+    Each publisher feed is tracked independently so a slow or failing publisher never
+    invalidates other feeds or triggers unnecessary XML re-parsing on HTTP 304 responses.
+    """
+
+    def __init__(
+        self,
+        max_feeds: int = 200,
+        max_items_per_feed: int = 30,
+        base_backoff_seconds: float = 60.0,
+        max_backoff_seconds: float = 1800.0,
+    ) -> None:
+        self.max_feeds = max_feeds
+        self.max_items_per_feed = max_items_per_feed
+        self.base_backoff_seconds = base_backoff_seconds
+        self.max_backoff_seconds = max_backoff_seconds
+        self._lock = threading.Lock()
+        self._feeds: dict[str, FeedState] = {}
+
+    def _evict_if_full(self) -> None:
+        if len(self._feeds) >= self.max_feeds:
+            oldest_key = next(iter(self._feeds), None)
+            if oldest_key is not None:
+                self._feeds.pop(oldest_key, None)
+
+    def is_due(self, feed_id: str, now: float | None = None) -> bool:
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            state = self._feeds.get(feed_id)
+            if state is None:
+                return True
+            if state.refreshing:
+                return False
+            return ts >= state.next_refresh_at
+
+    def try_claim_refresh(
+        self,
+        feed_id: str,
+        url: str,
+        *,
+        force: bool = False,
+        now: float | None = None,
+    ) -> bool:
+        """Atomically claim single-flight refresh ownership for one feed."""
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            state = self._feeds.get(feed_id)
+            if state is None:
+                self._evict_if_full()
+                self._feeds[feed_id] = FeedState(
+                    feed_id=feed_id,
+                    url=url,
+                    refreshing=True,
+                )
+                return True
+            if state.refreshing:
+                return False
+            if (not force) and ts < state.next_refresh_at:
+                return False
+            state.url = url
+            state.refreshing = True
+            return True
+
+    def get_conditional_headers(self, feed_id: str) -> dict[str, str]:
+        """Return stored ETag/Last-Modified conditional request headers for a feed."""
+        headers: dict[str, str] = {}
+        with self._lock:
+            state = self._feeds.get(feed_id)
+            if state is None or not state.items:
+                return headers
+            if state.etag:
+                headers["If-None-Match"] = state.etag
+            if state.last_modified:
+                headers["If-Modified-Since"] = state.last_modified
+        return headers
+
+    def record_success(
+        self,
+        feed_id: str,
+        url: str,
+        items: list[dict[str, Any]],
+        *,
+        refresh_interval: float,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        status_code: int = 200,
+        byte_size: int = 0,
+        now: float | None = None,
+    ) -> None:
+        ts = time.monotonic() if now is None else now
+        bounded_items = [dict(item) for item in items[: self.max_items_per_feed]]
+        with self._lock:
+            state = self._feeds.get(feed_id)
+            if state is None:
+                self._evict_if_full()
+                state = FeedState(feed_id=feed_id, url=url)
+                self._feeds[feed_id] = state
+            state.url = url
+            state.items = bounded_items
+            if etag is not None:
+                state.etag = etag.strip() or None
+            if last_modified is not None:
+                state.last_modified = last_modified.strip() or None
+            state.fetched_at = ts
+            state.last_checked_at = ts
+            state.next_refresh_at = ts + max(1.0, float(refresh_interval))
+            state.consecutive_failures = 0
+            state.refreshing = False
+            state.last_status = status_code
+            state.last_bytes = max(0, int(byte_size))
+            state.last_error = None
+
+    def record_not_modified(
+        self,
+        feed_id: str,
+        *,
+        refresh_interval: float,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        now: float | None = None,
+    ) -> None:
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            state = self._feeds.get(feed_id)
+            if state is None:
+                return
+            if etag is not None:
+                state.etag = etag.strip() or state.etag
+            if last_modified is not None:
+                state.last_modified = last_modified.strip() or state.last_modified
+            state.last_checked_at = ts
+            state.next_refresh_at = ts + max(1.0, float(refresh_interval))
+            state.consecutive_failures = 0
+            state.refreshing = False
+            state.last_status = 304
+            state.last_bytes = 0
+            state.last_error = None
+            state.supports_304 = True
+
+    def record_failure(
+        self,
+        feed_id: str,
+        url: str,
+        error_message: str,
+        *,
+        status_code: int | None = None,
+        now: float | None = None,
+    ) -> float:
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            state = self._feeds.get(feed_id)
+            if state is None:
+                self._evict_if_full()
+                state = FeedState(feed_id=feed_id, url=url)
+                self._feeds[feed_id] = state
+            state.consecutive_failures += 1
+            backoff = min(
+                self.max_backoff_seconds,
+                self.base_backoff_seconds * (2 ** (state.consecutive_failures - 1)),
+            )
+            state.last_checked_at = ts
+            state.next_refresh_at = ts + backoff
+            state.refreshing = False
+            state.last_status = status_code
+            state.last_error = error_message[:300]
+            return backoff
+
+    def get_items(self, feed_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            state = self._feeds.get(feed_id)
+            if state is None:
+                return []
+            return [dict(item) for item in state.items]
+
+    def get_items_for_feeds(self, feed_ids: list[str] | tuple[str, ...]) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        with self._lock:
+            for fid in feed_ids:
+                state = self._feeds.get(fid)
+                if state is not None and state.items:
+                    result.extend(dict(item) for item in state.items)
+        return result
+
+    def update_item_image(self, link: str, img_url: str) -> None:
+        if not link or not img_url:
+            return
+        canonical_target = canonicalize_article_url(link) or link
+        with self._lock:
+            for state in self._feeds.values():
+                for item in state.items:
+                    item_link = item.get("link")
+                    if not item_link or item.get("img_url"):
+                        continue
+                    item_canonical = canonicalize_article_url(item_link) or item_link
+                    if item_link == link or item_canonical == canonical_target:
+                        item["img_url"] = img_url
+
+    def get_state(self, feed_id: str) -> FeedState | None:
+        with self._lock:
+            state = self._feeds.get(feed_id)
+            if state is None:
+                return None
+            return FeedState(
+                feed_id=state.feed_id,
+                url=state.url,
+                items=[dict(item) for item in state.items],
+                etag=state.etag,
+                last_modified=state.last_modified,
+                fetched_at=state.fetched_at,
+                last_checked_at=state.last_checked_at,
+                next_refresh_at=state.next_refresh_at,
+                consecutive_failures=state.consecutive_failures,
+                refreshing=state.refreshing,
+                last_status=state.last_status,
+                last_bytes=state.last_bytes,
+                last_error=state.last_error,
+                supports_304=state.supports_304,
+            )
+
+    def get_stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "tracked_feeds": len(self._feeds),
+                "feeds_with_items": sum(1 for s in self._feeds.values() if s.items),
+                "feeds_in_backoff": sum(
+                    1 for s in self._feeds.values() if s.consecutive_failures > 0
+                ),
+                "feeds_supporting_304": sum(
+                    1 for s in self._feeds.values() if s.supports_304
+                ),
+                "total_cached_items": sum(len(s.items) for s in self._feeds.values()),
+            }
+
+    def clear(self) -> None:
+        with self._lock:
+            self._feeds.clear()
