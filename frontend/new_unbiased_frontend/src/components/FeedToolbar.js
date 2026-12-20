@@ -69,7 +69,7 @@ export function FilterSortBar({
   onResetFilters,
   availablePublishers = [],
   availableCountries = [],
-  allowRelevance = false,
+  viewModeToggle = null,
 }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [pubMenuOpen, setPubMenuOpen] = useState(false);
@@ -89,10 +89,7 @@ export function FilterSortBar({
   const activeCount =
     (selectedPubs.length > 0 ? 1 : 0) +
     (filters.country ? 1 : 0) +
-    (filters.dateRange ? 1 : 0) +
-    (filters.hasImage ? 1 : 0) +
-    (filters.hasAnalysis ? 1 : 0) +
-    (filters.sort && filters.sort !== 'newest' ? 1 : 0);
+    (filters.dateRange ? 1 : 0);
 
   function togglePublisher(name) {
     const exists = selectedPubs.includes(name);
@@ -104,27 +101,28 @@ export function FilterSortBar({
 
   return (
     <div className="filter-bar-wrap">
-      <div className="filter-bar-mobile-header">
-        <button
-          type="button"
-          className="filter-mobile-toggle"
-          aria-expanded={mobileOpen}
-          onClick={() => setMobileOpen((prev) => !prev)}
-        >
-          Filters{activeCount > 0 ? ` (${activeCount})` : ''}
-        </button>
-        {activeCount > 0 && (
+      <div className="filter-bar-top-row">
+        <div className="filter-bar-mobile-header">
           <button
             type="button"
-            className="filter-clear-btn"
-            onClick={onResetFilters}
+            className="filter-mobile-toggle"
+            aria-expanded={mobileOpen}
+            onClick={() => setMobileOpen((prev) => !prev)}
           >
-            Clear all
+            Filters{activeCount > 0 ? ` (${activeCount})` : ''}
           </button>
-        )}
-      </div>
+          {activeCount > 0 && (
+            <button
+              type="button"
+              className="filter-clear-btn"
+              onClick={onResetFilters}
+            >
+              Clear all
+            </button>
+          )}
+        </div>
 
-      <div className={`filter-controls-row ${mobileOpen ? 'is-mobile-open' : ''}`}>
+        <div className={`filter-controls-row ${mobileOpen ? 'is-mobile-open' : ''}`}>
         <div className="filter-pub-popover-wrap" ref={pubWrapRef}>
           <button
             type="button"
@@ -214,37 +212,6 @@ export function FilterSortBar({
           </div>
         )}
 
-        <label className={`filter-chip-toggle ${filters.hasImage ? 'is-active' : ''}`}>
-          <input
-            type="checkbox"
-            checked={Boolean(filters.hasImage)}
-            onChange={(e) => onChangeFilters({ ...filters, hasImage: e.target.checked })}
-          />
-          <span>With images</span>
-        </label>
-
-        <label className={`filter-chip-toggle ${filters.hasAnalysis ? 'is-active' : ''}`}>
-          <input
-            type="checkbox"
-            checked={Boolean(filters.hasAnalysis)}
-            onChange={(e) => onChangeFilters({ ...filters, hasAnalysis: e.target.checked })}
-          />
-          <span>AI analyzed</span>
-        </label>
-
-        <select
-          className="filter-select filter-sort-select"
-          aria-label="Sort articles"
-          value={filters.sort || 'newest'}
-          onChange={(e) => onChangeFilters({ ...filters, sort: e.target.value })}
-        >
-          <option value="newest">Newest first</option>
-          <option value="oldest">Oldest first</option>
-          <option value="most_covered">Most covered</option>
-          <option value="publisher">Publisher (A–Z)</option>
-          {allowRelevance && <option value="relevance">Most relevant</option>}
-        </select>
-
         {activeCount > 0 && (
           <button
             type="button"
@@ -253,6 +220,11 @@ export function FilterSortBar({
           >
             Clear all
           </button>
+        )}
+        </div>
+
+        {viewModeToggle && (
+          <div className="filter-bar-view-toggle">{viewModeToggle}</div>
         )}
       </div>
 
@@ -286,33 +258,6 @@ export function FilterSortBar({
               }
             >
               Date: {filters.dateRange} ×
-            </button>
-          )}
-          {filters.hasImage && (
-            <button
-              type="button"
-              className="active-filter-pill"
-              onClick={() => onChangeFilters({ ...filters, hasImage: false })}
-            >
-              With images ×
-            </button>
-          )}
-          {filters.hasAnalysis && (
-            <button
-              type="button"
-              className="active-filter-pill"
-              onClick={() => onChangeFilters({ ...filters, hasAnalysis: false })}
-            >
-              AI analyzed ×
-            </button>
-          )}
-          {filters.sort && filters.sort !== 'newest' && (
-            <button
-              type="button"
-              className="active-filter-pill"
-              onClick={() => onChangeFilters({ ...filters, sort: 'newest' })}
-            >
-              Sort: {filters.sort.replace('_', ' ')} ×
             </button>
           )}
         </div>

@@ -2632,10 +2632,22 @@
   gap: 0.55rem;
 }
 
+.filter-bar-top-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.filter-bar-view-toggle {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
 .filter-bar-mobile-header {
   display: none;
   align-items: center;
-  justify-content: space-between;
   gap: 0.5rem;
 }
 
@@ -2783,12 +2795,24 @@
 }
 
 @media (max-width: 768px) {
+  .filter-bar-top-row {
+    align-items: center;
+  }
+
   .filter-bar-mobile-header {
     display: flex;
+    order: 1;
+  }
+
+  .filter-bar-view-toggle {
+    order: 2;
+    margin-left: auto;
   }
 
   .filter-controls-row {
     display: none;
+    order: 3;
+    width: 100%;
   }
 
   .filter-controls-row.is-mobile-open {

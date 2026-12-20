@@ -4246,7 +4246,6 @@ function App() {
                     Showing {startItem}&ndash;{endItem} of {totalArticles} stories
                   </span>
                 </div>
-                <ViewModeToggle viewMode={viewMode} onChange={handleViewModeChange} />
               </div>
 
               <FilterSortBar
@@ -4255,7 +4254,9 @@ function App() {
                 onResetFilters={handleResetFilters}
                 availablePublishers={availablePublishers}
                 availableCountries={availableCountries}
-                allowRelevance={feedMode === 'category' || feedMode === 'search'}
+                viewModeToggle={
+                  <ViewModeToggle viewMode={viewMode} onChange={handleViewModeChange} />
+                }
               />
 
               <ul className={`article-grid is-view-${viewMode}`}>

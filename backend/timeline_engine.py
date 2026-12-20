@@ -92,7 +92,7 @@ def build_story_timeline_events(
         anchor,
         pool,
         max_related=max_related,
-        max_hours_apart=336.0,  # up to 14 days for developing stories
+        max_hours_apart=168.0,  # up to 7 days for developing stories
     )
 
     seen_links: set[str] = set()

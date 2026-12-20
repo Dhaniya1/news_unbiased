@@ -42,6 +42,29 @@ _OPINION_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
+# High-frequency entities, locations, titles, and generic verbs that commonly appear
+# across completely unrelated daily stories and must NOT by themselves trigger grouping.
+_GENERIC_NEWS_TERMS = frozenset({
+    "india", "indian", "delhi", "mumbai", "bengaluru", "chennai", "kolkata", "hyderabad",
+    "usa", "america", "american", "china", "chinese", "russia", "russian", "ukraine",
+    "israel", "iran", "pakistan", "britain", "british", "london", "europe", "european",
+    "world", "global", "national", "international", "state", "states", "city", "public",
+    "modi", "trump", "biden", "putin", "xi", "starmer", "rahul", "gandhi", "bjp", "congress",
+    "government", "govt", "minister", "ministers", "prime", "president", "leader", "leaders",
+    "court", "supreme", "police", "army", "military", "official", "officials", "people",
+    "news", "live", "update", "updates", "breaking", "watch", "video", "today", "yesterday",
+    "tomorrow", "week", "month", "year", "years", "day", "days", "report", "reports",
+    "said", "says", "say", "told", "calls", "amid", "over", "after", "before", "into",
+    "market", "markets", "stock", "stocks", "share", "shares", "bank", "banks", "economy",
+    "price", "prices", "rate", "rates", "rise", "rises", "fall", "falls", "drop", "drops",
+    "high", "low", "big", "top", "major", "new", "old", "former", "first", "second", "third",
+    "deal", "talks", "plan", "plans", "bill", "law", "case", "hit", "hits", "set", "gets",
+    "win", "wins", "loss", "lost", "team", "match", "game", "series", "cricket", "football",
+    "ipl", "cup", "fears", "ahead", "back", "next", "more", "most", "out", "down", "house",
+    "white", "apple", "google", "meta", "microsoft", "openai", "amazon", "tesla", "india's",
+    "trump's", "modi's", "china's", "russia's", "us's", "uk's",
+})
+
 # Factual parent-organization and country-of-origin registry for configured publishers.
 # Political leanings are intentionally omitted because we do not invent bias ratings.
 _PUBLISHER_REGISTRY: dict[str, tuple[str, str]] = {
@@ -211,12 +234,12 @@ def score_story_similarity(
     anchor: dict[str, Any],
     candidate: dict[str, Any],
     *,
-    max_hours_apart: float = 240.0,
+    max_hours_apart: float = 120.0,
 ) -> float:
-    """Compute similarity score between two articles covering the same underlying event.
+    """Compute strict event similarity between two articles covering the exact same event.
 
-    Returns 0.0 when articles appear unrelated, too far apart chronologically,
-    or mix opinion columns with unrelated straight-news reports.
+    Returns 0.0 unless headlines share strong specific (non-generic) event overlap,
+    consistent years, close publication windows, and adequate headline similarity.
     """
     a_title_raw = (anchor.get("title") or "").strip()
     c_title_raw = (candidate.get("title") or "").strip()
@@ -232,7 +255,7 @@ def score_story_similarity(
             normalize_headline_for_dedup(a_title),
             normalize_headline_for_dedup(c_title),
         ).ratio()
-        if norm_ratio < 0.72:
+        if norm_ratio < 0.80:
             return 0.0
 
     a_dt = _parse_timestamp_utc(anchor.get("published"))
@@ -243,18 +266,16 @@ def score_story_similarity(
         if hours_diff > max_hours_apart:
             return 0.0
         if hours_diff <= 24.0:
-            time_bonus = 1.6
+            time_bonus = 1.2
         elif hours_diff <= 72.0:
-            time_bonus = 0.9
-        elif hours_diff <= 144.0:
-            time_bonus = 0.3
+            time_bonus = 0.6
 
     a_norm = normalize_headline_for_dedup(a_title)
     c_norm = normalize_headline_for_dedup(c_title)
     seq_ratio = SequenceMatcher(None, a_norm, c_norm).ratio() if a_norm and c_norm else 0.0
 
-    a_entities, _ = extract_event_entities_and_terms(a_title, anchor.get("content") or "")
-    c_entities, _ = extract_event_entities_and_terms(c_title, candidate.get("content") or "")
+    a_entities, _ = extract_event_entities_and_terms(a_title, "")
+    c_entities, _ = extract_event_entities_and_terms(c_title, "")
     a_ent_words = {tok for ent in a_entities for tok in ent.split() if len(tok) >= 2}
     c_ent_words = {tok for ent in c_entities for tok in ent.split() if len(tok) >= 2}
 
@@ -263,15 +284,15 @@ def score_story_similarity(
     if not a_title_tokens or not c_title_tokens:
         return 0.0
 
-    a_body_tokens = set(_significant_tokens(strip_html_text(anchor.get("content") or "")[:600]))
-    c_body_tokens = set(_significant_tokens(strip_html_text(candidate.get("content") or "")[:600]))
-    a_all = a_title_tokens | a_body_tokens
-    c_all = c_title_tokens | c_body_tokens
+    a_body_tokens = set(_significant_tokens(strip_html_text(anchor.get("content") or "")[:400]))
+    c_body_tokens = set(_significant_tokens(strip_html_text(candidate.get("content") or "")[:400]))
 
     shared_title = a_title_tokens & c_title_tokens
-    shared_all = a_all & c_all
+    shared_specific_title = shared_title - _GENERIC_NEWS_TERMS
+    shared_body_specific = (a_body_tokens & c_body_tokens) - shared_title - _GENERIC_NEWS_TERMS
     shared_ent = a_ent_words & c_ent_words
     title_jaccard = len(shared_title) / len(a_title_tokens | c_title_tokens)
+    overlap_coeff = len(shared_title) / min(len(a_title_tokens), len(c_title_tokens))
 
     # Guard against numeric/year mismatches in otherwise similar event headlines (e.g. 2022 vs 2026)
     a_nums = {t for t in a_title_tokens if t.isdigit() and len(t) == 4}
@@ -285,23 +306,25 @@ def score_story_similarity(
         if any(int(y) < c_dt.year for y in a_nums if y.isdigit()):
             return 0.0
 
-    # Reject articles with weak entity/title overlap even if broad topic keywords match.
-    if len(a_ent_words) >= 2 and len(c_ent_words) >= 2 and len(shared_ent) == 0 and seq_ratio < 0.65:
+    # Strict precision gates: prevent unrelated stories sharing only broad topic/location/name tokens.
+    if len(shared_title) < 3 and not (len(shared_title) >= 2 and seq_ratio >= 0.68):
         return 0.0
-    if len(shared_title) < 2 and len(shared_ent) < 2 and seq_ratio < 0.62:
+    if len(shared_specific_title) < 2 and seq_ratio < 0.72:
         return 0.0
-    if len(shared_title) == 0 and len(shared_all) < 4:
+    if title_jaccard < 0.30 and overlap_coeff < 0.55 and seq_ratio < 0.62:
+        return 0.0
+    if len(a_ent_words) >= 2 and len(c_ent_words) >= 2 and len(shared_ent) == 0 and seq_ratio < 0.70:
         return 0.0
 
     score = (
-        len(shared_ent) * 2.2
-        + len(shared_title) * 1.4
-        + title_jaccard * 4.0
-        + seq_ratio * 2.8
-        + len(shared_all - shared_title) * 0.35
+        len(shared_specific_title) * 2.4
+        + len(shared_ent) * 1.4
+        + title_jaccard * 5.0
+        + seq_ratio * 3.0
+        + min(1.5, len(shared_body_specific) * 0.3)
         + time_bonus
     )
-    if score < 5.0:
+    if score < 9.0:
         return 0.0
     return round(score, 3)
 
@@ -311,7 +334,7 @@ def find_related_story_articles(
     pool: list[dict[str, Any]],
     *,
     max_related: int = 20,
-    max_hours_apart: float = 240.0,
+    max_hours_apart: float = 120.0,
 ) -> list[dict[str, Any]]:
     """Return deduplicated articles from `pool` covering the same story event as `anchor`."""
     anchor_link = (anchor.get("link") or "").strip()
@@ -346,7 +369,7 @@ def compute_coverage_diversity(
     pool: list[dict[str, Any]],
     *,
     max_related: int = 20,
-    max_hours_apart: float = 240.0,
+    max_hours_apart: float = 120.0,
 ) -> dict[str, Any]:
     """Compute factual coverage diversity metrics for an article's story group."""
     related = find_related_story_articles(

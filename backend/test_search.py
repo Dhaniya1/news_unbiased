@@ -5440,6 +5440,30 @@ class SecurityHardeningTests(unittest.TestCase):
             },
         ]
 
+        # Strict precision checks: broad shared entities/locations/generic words must NOT match
+        from coverage_engine import score_story_similarity
+        self.assertEqual(
+            score_story_similarity(
+                {"title": "India PM Modi meets US officials in Delhi", "published": "2026-12-20T10:00:00Z"},
+                {"title": "India PM Modi inaugurates metro project in Delhi", "published": "2026-12-20T11:00:00Z"},
+            ),
+            0.0,
+        )
+        self.assertEqual(
+            score_story_similarity(
+                {"title": "Trump announces new tariffs on China", "published": "2026-12-20T10:00:00Z"},
+                {"title": "Trump meets business leaders on China trade", "published": "2026-12-20T11:00:00Z"},
+            ),
+            0.0,
+        )
+        self.assertEqual(
+            score_story_similarity(
+                {"title": "Stock market rises amid inflation fears", "published": "2026-12-20T10:00:00Z"},
+                {"title": "Global market rises amid oil fears", "published": "2026-12-20T11:00:00Z"},
+            ),
+            0.0,
+        )
+
         cov = compute_coverage_diversity(anchor, pool)
         self.assertEqual(cov["total_articles"], 5)  # anchor + 4 matching
         self.assertEqual(cov["distinct_publishers"], 4)  # The Hindu, BBC News, BBC Sport, Mint
