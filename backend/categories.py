@@ -10,6 +10,15 @@ from rss_cache import canonicalize_article_url
 
 DEFAULT_CATEGORY_ID = "latest"
 
+HOMEPAGE_DIRECT_RSS_FEEDS: tuple[tuple[str, str], ...] = (
+    ("BBC News", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+    ("The Guardian", "https://www.theguardian.com/international/rss"),
+    ("NDTV", "https://feeds.feedburner.com/NdtvNews-TopStories"),
+    ("The Hindu", "https://www.thehindu.com/feeder/default.rss"),
+    ("CNBC", "https://www.cnbc.com/id/100003114/device/rss/rss.html"),
+    ("TechCrunch", "https://techcrunch.com/feed/"),
+)
+
 
 @dataclass(frozen=True)
 class CategoryConfig:
@@ -20,6 +29,7 @@ class CategoryConfig:
     keywords: tuple[str, ...]
     exclude_keywords: tuple[str, ...] = ()
     region_override: tuple[str, str, str] | None = None
+    direct_rss_feeds: tuple[tuple[str, str], ...] = ()
 
 
 CATEGORIES: tuple[CategoryConfig, ...] = (
@@ -35,6 +45,11 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "party", "mp", "mla", "governor", "court", "supreme court",
         ),
         exclude_keywords=("fantasy league", "box office", "celebrity wedding"),
+        direct_rss_feeds=(
+            ("The Guardian", "https://www.theguardian.com/politics/rss"),
+            ("BBC News", "https://feeds.bbci.co.uk/news/politics/rss.xml"),
+            ("The Hindu", "https://www.thehindu.com/news/national/feeder/default.rss"),
+        ),
     ),
     CategoryConfig(
         id="technology",
@@ -49,6 +64,12 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "laptop", "hardware", "quantum", "developer",
         ),
         exclude_keywords=("apple pie", "recipe", "horoscope"),
+        direct_rss_feeds=(
+            ("BBC News", "https://feeds.bbci.co.uk/news/technology/rss.xml"),
+            ("TechCrunch", "https://techcrunch.com/feed/"),
+            ("CNBC", "https://www.cnbc.com/id/19854910/device/rss/rss.html"),
+            ("The Guardian", "https://www.theguardian.com/technology/rss"),
+        ),
     ),
     CategoryConfig(
         id="business",
@@ -63,6 +84,12 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "fed", "rbi", "interest rate", "exports", "imports", "tariff",
         ),
         exclude_keywords=("sports highlights", "movie review"),
+        direct_rss_feeds=(
+            ("BBC News", "https://feeds.bbci.co.uk/news/business/rss.xml"),
+            ("CNBC", "https://www.cnbc.com/id/10001147/device/rss/rss.html"),
+            ("NDTV", "https://feeds.feedburner.com/NDTV-Business"),
+            ("The Hindu", "https://www.thehindu.com/business/feeder/default.rss"),
+        ),
     ),
     CategoryConfig(
         id="science",
@@ -76,6 +103,11 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "fossil", "archaeology", "astronomy", "laboratory", "experiment", "ocean",
         ),
         exclude_keywords=("celebrity gossip", "stock dividend", "cricket score"),
+        direct_rss_feeds=(
+            ("BBC News", "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml"),
+            ("ScienceDaily", "https://www.sciencedaily.com/rss/top.xml"),
+            ("The Guardian", "https://www.theguardian.com/science/rss"),
+        ),
     ),
     CategoryConfig(
         id="world",
@@ -87,6 +119,12 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "european", "asia", "africa", "middle east", "americas", "summit",
             "treaty", "foreign", "diplomatic", "diplomacy", "ceasefire", "sanctions",
             "border", "embassy", "bilateral", "refugee", "prime minister", "president",
+        ),
+        direct_rss_feeds=(
+            ("BBC News", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+            ("The Guardian", "https://www.theguardian.com/world/rss"),
+            ("CNBC", "https://www.cnbc.com/id/15839069/device/rss/rss.html"),
+            ("The Hindu", "https://www.thehindu.com/news/international/feeder/default.rss"),
         ),
     ),
     CategoryConfig(
@@ -101,6 +139,11 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "gujarat", "uttar pradesh", "bjp", "congress", "budget", "niti",
         ),
         region_override=("en-IN", "IN", "IN:en"),
+        direct_rss_feeds=(
+            ("NDTV", "https://feeds.feedburner.com/ndtvnews-india-news"),
+            ("The Hindu", "https://www.thehindu.com/news/national/feeder/default.rss"),
+            ("BBC News", "https://feeds.bbci.co.uk/news/world/asia/india/rss.xml"),
+        ),
     ),
     CategoryConfig(
         id="sports",
@@ -114,6 +157,11 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "athlete", "coach", "medal", "grand slam", "stadium", "playoff", "test series",
         ),
         exclude_keywords=("stock exchange", "parliamentary vote"),
+        direct_rss_feeds=(
+            ("ESPN", "https://www.espn.com/espn/rss/news"),
+            ("The Guardian", "https://www.theguardian.com/uk/sport/rss"),
+            ("BBC Sport", "https://feeds.bbci.co.uk/sport/rss.xml"),
+        ),
     ),
     CategoryConfig(
         id="entertainment",
@@ -127,6 +175,10 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "tv", "celebrity", "festival", "trailer", "hollywood", "bollywood",
         ),
         exclude_keywords=("semiconductor", "central bank"),
+        direct_rss_feeds=(
+            ("The Guardian", "https://www.theguardian.com/culture/rss"),
+            ("BBC News", "https://feeds.bbci.co.uk/news/entertainment_and_arts/rss.xml"),
+        ),
     ),
     CategoryConfig(
         id="health",
@@ -140,6 +192,11 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "wellness", "therapy", "drug", "public health", "outbreak", "diagnosis",
         ),
         exclude_keywords=("stock rally", "world cup"),
+        direct_rss_feeds=(
+            ("BBC News", "https://feeds.bbci.co.uk/news/health/rss.xml"),
+            ("ScienceDaily", "https://www.sciencedaily.com/rss/top/health.xml"),
+            ("The Guardian", "https://www.theguardian.com/society/rss"),
+        ),
     ),
     CategoryConfig(
         id="environment",
@@ -153,6 +210,10 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "conservation", "sustainability", "net zero", "plastic", "ecosystem", "cop",
         ),
         exclude_keywords=("political sitcom", "box office"),
+        direct_rss_feeds=(
+            ("The Guardian", "https://www.theguardian.com/environment/rss"),
+            ("BBC News", "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml"),
+        ),
     ),
     CategoryConfig(
         id="education",
@@ -166,6 +227,10 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "academic", "faculty", "tuition", "stem", "learning", "neet", "jee",
         ),
         exclude_keywords=("celebrity tour", "premier league"),
+        direct_rss_feeds=(
+            ("The Guardian", "https://www.theguardian.com/education/rss"),
+            ("BBC News", "https://feeds.bbci.co.uk/news/education/rss.xml"),
+        ),
     ),
     CategoryConfig(
         id="lifestyle",
@@ -179,6 +244,10 @@ CATEGORIES: tuple[CategoryConfig, ...] = (
             "art", "culture", "heritage", "coffee", "cooking", "habit",
         ),
         exclude_keywords=("missile", "central bank rate"),
+        direct_rss_feeds=(
+            ("The Guardian", "https://www.theguardian.com/lifeandstyle/rss"),
+            ("The Guardian Travel", "https://www.theguardian.com/travel/rss"),
+        ),
     ),
 )
 

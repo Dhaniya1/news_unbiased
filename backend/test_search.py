@@ -4643,6 +4643,74 @@ class SecurityHardeningTests(unittest.TestCase):
                 self.assertEqual(req_ms, 0.0)
                 self.assertEqual(feed.bozo, 1)
 
+    def test_direct_publisher_feeds_merge_images_and_fallback(self):
+        from main import _fetch_and_merge_direct_feeds
+
+        feeds = (
+            ("BBC News", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+            ("The Guardian", "https://www.theguardian.com/international/rss"),
+            ("Broken Feed", "https://broken.example.com/rss.xml"),
+        )
+
+        def fake_fetch(url):
+            if "bbci.co.uk" in url:
+                return (
+                    SimpleNamespace(
+                        entries=[
+                            {
+                                "title": "Global climate talks open",
+                                "link": "https://www.bbc.com/news/climate-1?utm_source=rss",
+                                "published": "2026-12-20T10:00:00Z",
+                                "summary": "Delegates met in Geneva.",
+                                "media_thumbnail": [{"url": "https://ichef.bbci.co.uk/news/climate.jpg"}],
+                            }
+                        ],
+                        bozo=0,
+                    ),
+                    12.0,
+                    2.0,
+                )
+            if "theguardian.com" in url:
+                return (
+                    SimpleNamespace(
+                        entries=[
+                            {
+                                "title": "Tech market surges",
+                                "link": "https://www.theguardian.com/tech/surge",
+                                "published": "2026-12-20T12:00:00Z",
+                                "summary": "Semiconductor shares rallied.",
+                                "media_content": [{"url": "https://i.guim.co.uk/img/surge.jpg", "medium": "image"}],
+                            },
+                            {
+                                # Duplicate canonical URL from BBC should be deduplicated
+                                "title": "Global climate talks open (dup)",
+                                "link": "https://www.bbc.com/news/climate-1",
+                                "published": "2026-12-20T09:00:00Z",
+                                "summary": "Duplicate copy.",
+                            },
+                        ],
+                        bozo=0,
+                    ),
+                    15.0,
+                    3.0,
+                )
+            return SimpleNamespace(entries=[], bozo=1, bozo_exception=RuntimeError("timeout")), 5.0, 0.0
+
+        with patch("main._fetch_and_parse_rss", side_effect=fake_fetch):
+            items, _req_ms, _parse_ms = _fetch_and_merge_direct_feeds(feeds)
+
+        self.assertEqual(len(items), 2)
+        # Sorted newest-first across publishers
+        self.assertEqual(items[0]["source"], "The Guardian")
+        self.assertEqual(items[0]["img_url"], "https://i.guim.co.uk/img/surge.jpg")
+        self.assertEqual(items[1]["source"], "BBC News")
+        self.assertEqual(items[1]["img_url"], "https://ichef.bbci.co.uk/news/climate.jpg")
+        # Links are direct publisher URLs (never news.google.com wrappers)
+        self.assertTrue(all(not is_google_news_article_url(i["link"]) for i in items))
+
+        # Every category configures direct publisher RSS feeds
+        self.assertTrue(all(bool(cat.direct_rss_feeds) for cat in CATEGORIES))
+
     def test_jwt_tampering_alg_none_wrong_typ_and_invalid_sub_rejected(self):
         import base64
         import hashlib

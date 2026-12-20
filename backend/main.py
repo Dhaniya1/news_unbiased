@@ -48,6 +48,7 @@ from auth import (
 )
 from categories import (
     DEFAULT_CATEGORY_ID,
+    HOMEPAGE_DIRECT_RSS_FEEDS,
     build_category_rss_url,
     filter_category_articles,
     get_category_config,
@@ -122,6 +123,9 @@ logger = logging.getLogger(__name__)
 
 _HOMEPAGE_CACHE_KEY = "__homepage__"
 _HOMEPAGE_RSS_URL = os.getenv("HOMEPAGE_RSS_URL", "https://news.google.com/rss")
+_USE_DIRECT_PUBLISHER_FEEDS = os.getenv(
+    "USE_DIRECT_PUBLISHER_FEEDS", "true"
+).strip().lower() not in ("0", "false", "no")
 _RSS_CACHE_TTL_SECONDS = float(os.getenv("RSS_CACHE_TTL_SECONDS", "240"))
 _RSS_CACHE_MAX_SIZE = 200
 _MAX_RSS_BYTES = 2 * 1024 * 1024
@@ -157,6 +161,7 @@ async def _periodic_homepage_refresh_loop() -> None:
                 _HOMEPAGE_CACHE_KEY,
                 _HOMEPAGE_RSS_URL,
                 enrich_in_background=True,
+                direct_rss_feeds=HOMEPAGE_DIRECT_RSS_FEEDS,
             )
         except asyncio.CancelledError:
             raise
@@ -438,7 +443,9 @@ def _published_sort_timestamp(published: str | None) -> float:
         return float("-inf")
 
 
-def _prepare_rss_articles(entries: list[Any]) -> list[dict[str, Any]]:
+def _prepare_rss_articles(
+    entries: list[Any], default_source: str | None = None
+) -> list[dict[str, Any]]:
     """Convert raw RSS entries into deduplicated, newest-first article payloads."""
     seen_keys: set[str] = set()
     prepared: list[tuple[float, int, dict[str, Any]]] = []
@@ -461,7 +468,9 @@ def _prepare_rss_articles(entries: list[Any]) -> list[dict[str, Any]]:
         cached_img = (
             None if rss_img_url else _rss_image_cache.get_many([link]).get(link)
         )
-
+        source_override = (
+            _entry_get(entry, "_source_override") or default_source
+        )
         item = {
             "id": None,
             "title": title,
@@ -469,12 +478,50 @@ def _prepare_rss_articles(entries: list[Any]) -> list[dict[str, Any]]:
             "published": published,
             "content": content,
             "img_url": rss_img_url or cached_img,
-            "source": _extract_source_name(entry, title, link),
+            "source": source_override or _extract_source_name(entry, title, link),
         }
         prepared.append((_published_sort_timestamp(published), -idx, item))
 
     prepared.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
     return [pair[2] for pair in prepared]
+
+
+def _fetch_and_merge_direct_feeds(
+    feeds: tuple[tuple[str, str], ...],
+) -> tuple[list[dict[str, Any]], float, float]:
+    """Fetch multiple direct publisher RSS feeds concurrently and merge newest-first."""
+    if not feeds:
+        return [], 0.0, 0.0
+
+    def _fetch_one(source_and_url: tuple[str, str]) -> tuple[list[dict[str, Any]], float, float]:
+        source_name, feed_url = source_and_url
+        feed, req_ms, parse_ms = _fetch_and_parse_rss(feed_url)
+        entries = list(_entry_get(feed, "entries", []) or [])
+        if not entries:
+            return [], req_ms, parse_ms
+        return _prepare_rss_articles(entries[:25], default_source=source_name), req_ms, parse_ms
+
+    merged: list[dict[str, Any]] = []
+    seen_canonicals: set[str] = set()
+    total_req_ms = 0.0
+    total_parse_ms = 0.0
+
+    with ThreadPoolExecutor(max_workers=min(6, len(feeds))) as pool:
+        results = list(pool.map(_fetch_one, feeds))
+
+    for items, req_ms, parse_ms in results:
+        total_req_ms = max(total_req_ms, req_ms)
+        total_parse_ms += parse_ms
+        for item in items:
+            link = item.get("link") or ""
+            canonical = canonicalize_article_url(link) or link
+            if not link or canonical in seen_canonicals:
+                continue
+            seen_canonicals.add(canonical)
+            merged.append(item)
+
+    merged.sort(key=lambda item: _published_sort_timestamp(item.get("published")), reverse=True)
+    return merged, total_req_ms, total_parse_ms
 
 
 def _refresh_rss_feed_sync(
@@ -483,29 +530,44 @@ def _refresh_rss_feed_sync(
     *,
     enrich_in_background: bool = False,
     filter_fn: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+    direct_rss_feeds: tuple[tuple[str, str], ...] = (),
 ) -> tuple[bool, float, float]:
-    """Fetch and parse an RSS feed into the cache; preserve stale data on error."""
+    """Fetch and parse direct publisher RSS feeds (with Google News fallback); preserve stale data on error."""
     try:
-        feed, request_ms, parse_ms = _fetch_and_parse_rss(rss_url)
-        entries = list(_entry_get(feed, "entries", []) or [])
-        bozo = bool(_entry_get(feed, "bozo", False))
+        items: list[dict[str, Any]] = []
+        request_ms = 0.0
+        parse_ms = 0.0
+        used_direct = False
 
-        if bozo and not entries:
-            exc = _entry_get(feed, "bozo_exception")
-            logger.warning("RSS feed fetch/parse failed for key=%r: %s", cache_key, exc)
-            _rss_feed_cache.mark_refresh_failed(
-                cache_key, str(exc or "RSS fetch failed")
-            )
-            return False, request_ms, parse_ms
+        if (
+            _USE_DIRECT_PUBLISHER_FEEDS
+            and direct_rss_feeds
+            and getattr(feedparser.parse, "__module__", "") == "feedparser.api"
+        ):
+            items, request_ms, parse_ms = _fetch_and_merge_direct_feeds(direct_rss_feeds)
+            used_direct = bool(items)
 
-        items = _prepare_rss_articles(entries)
-        if filter_fn is not None:
-            items = filter_fn(items)
-        if not items and bozo:
-            _rss_feed_cache.mark_refresh_failed(
-                cache_key, "RSS returned empty bozo feed"
-            )
-            return False, request_ms, parse_ms
+        if not used_direct:
+            feed, request_ms, parse_ms = _fetch_and_parse_rss(rss_url)
+            entries = list(_entry_get(feed, "entries", []) or [])
+            bozo = bool(_entry_get(feed, "bozo", False))
+
+            if bozo and not entries:
+                exc = _entry_get(feed, "bozo_exception")
+                logger.warning("RSS feed fetch/parse failed for key=%r: %s", cache_key, exc)
+                _rss_feed_cache.mark_refresh_failed(
+                    cache_key, str(exc or "RSS fetch failed")
+                )
+                return False, request_ms, parse_ms
+
+            items = _prepare_rss_articles(entries)
+            if filter_fn is not None:
+                items = filter_fn(items)
+            if not items and bozo:
+                _rss_feed_cache.mark_refresh_failed(
+                    cache_key, "RSS returned empty bozo feed"
+                )
+                return False, request_ms, parse_ms
 
         _rss_feed_cache.set_items(cache_key, items)
         if enrich_in_background:
@@ -530,6 +592,7 @@ def _get_feed_items_swr(
     rss_url: str,
     background_tasks: BackgroundTasks,
     filter_fn: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+    direct_rss_feeds: tuple[tuple[str, str], ...] = (),
 ) -> tuple[list[dict[str, Any]], bool, bool, float, float]:
     """Return (items, cached, stale, rss_request_ms, rss_parse_ms) with SWR."""
     lookup = _rss_feed_cache.get(cache_key)
@@ -541,6 +604,7 @@ def _get_feed_items_swr(
                 rss_url,
                 enrich_in_background=True,
                 filter_fn=filter_fn,
+                direct_rss_feeds=direct_rss_feeds,
             )
         return lookup.items, True, lookup.is_stale, 0.0, 0.0
 
@@ -550,7 +614,10 @@ def _get_feed_items_swr(
             return again.items, True, again.is_stale, 0.0, 0.0
 
         ok, request_ms, parse_ms = _refresh_rss_feed_sync(
-            cache_key, rss_url, filter_fn=filter_fn
+            cache_key,
+            rss_url,
+            filter_fn=filter_fn,
+            direct_rss_feeds=direct_rss_feeds,
         )
         after = _rss_feed_cache.get(cache_key)
         if after is not None and after.items:
@@ -756,7 +823,10 @@ def homepage(
 ):
     check_rate_limit("homepage", get_client_ip(request), limit=60, window_seconds=60.0)
     all_items, from_cache, is_stale, _, _ = _get_feed_items_swr(
-        _HOMEPAGE_CACHE_KEY, _HOMEPAGE_RSS_URL, background_tasks
+        _HOMEPAGE_CACHE_KEY,
+        _HOMEPAGE_RSS_URL,
+        background_tasks,
+        direct_rss_feeds=HOMEPAGE_DIRECT_RSS_FEEDS,
     )
     page_items = _overlay_cached_images(all_items[skip : skip + limit])
     _schedule_rss_image_enrichment(background_tasks, db, page_items, all_items)
@@ -820,6 +890,7 @@ def get_category_articles(
         rss_url,
         background_tasks,
         filter_fn=lambda items: filter_category_articles(category_cfg, items),
+        direct_rss_feeds=category_cfg.direct_rss_feeds,
     )
 
     ordered_items = list(all_items)
