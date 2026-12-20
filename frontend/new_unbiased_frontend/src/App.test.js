@@ -26,6 +26,7 @@ describe('News Unbiased RSS-first frontend integration', () => {
   beforeEach(() => {
     jest.restoreAllMocks();
     window.localStorage.clear();
+    window.history.replaceState(null, '', '/');
   });
 
   test('switches between light and dark mode and persists preference', async () => {
@@ -2619,5 +2620,205 @@ describe('News Unbiased RSS-first frontend integration', () => {
       pushStateSpy.mockRestore();
       backSpy.mockRestore();
     }
+  });
+
+  test('supports switching viewing modes with localStorage persistence and zero extra fetches', async () => {
+    const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation((url) => {
+      if (String(url).includes('/homepage')) {
+        return Promise.resolve(
+          jsonResponse({
+            query: 'Top Stories',
+            total_articles: 2,
+            skip: 0,
+            limit: 15,
+            articles: [
+              {
+                id: null,
+                title: 'Global Climate Summit Opens',
+                link: 'https://www.theguardian.com/climate-1',
+                published: '2026-12-20T10:00:00Z',
+                source: 'The Guardian',
+                img_url: 'https://i.guim.co.uk/climate.jpg',
+              },
+              {
+                id: null,
+                title: 'AI Chip Demand Surges',
+                link: 'https://techcrunch.com/chip-1',
+                published: '2026-12-20T09:00:00Z',
+                source: 'TechCrunch',
+                img_url: null,
+              },
+            ],
+            available_publishers: ['TechCrunch', 'The Guardian'],
+            available_countries: ['UK', 'US'],
+          })
+        );
+      }
+      if (String(url).includes('/categories')) {
+        return Promise.resolve(jsonResponse({ default_category: 'latest', categories: [] }));
+      }
+      return Promise.resolve(jsonResponse({ images: {}, images_by_link: {}, pending_links: [], failed_links: [] }));
+    });
+
+    const { container } = render(<App />);
+    await screen.findByText('Global Climate Summit Opens');
+    const callsBeforeToggle = fetchSpy.mock.calls.length;
+
+    expect(container.querySelector('.article-grid')).toHaveClass('is-view-cards');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Compact List View' }));
+    expect(container.querySelector('.article-grid')).toHaveClass('is-view-list');
+    expect(window.localStorage.getItem('news_unbiased_view_mode')).toBe('list');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Headline-Only View' }));
+    expect(container.querySelector('.article-grid')).toHaveClass('is-view-headlines');
+    expect(window.localStorage.getItem('news_unbiased_view_mode')).toBe('headlines');
+
+    // No extra RSS requests triggered by view switching
+    expect(fetchSpy.mock.calls.length).toBe(callsBeforeToggle);
+  });
+
+  test('renders filters, sorting, active pills, URL sync, coverage diversity, and expandable timeline', async () => {
+    jest.spyOn(global, 'fetch').mockImplementation((url, opts) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/articles/coverage')) {
+        return Promise.resolve(
+          jsonResponse({
+            anchor_link: 'https://www.thehindu.com/story-1',
+            total_articles: 4,
+            related_article_count: 3,
+            distinct_publishers: 3,
+            distinct_parent_organizations: 2,
+            indian_publishers: 2,
+            international_publishers: 1,
+            country_distribution: [
+              { country_code: 'IN', country_name: 'India', publisher_count: 2 },
+              { country_code: 'UK', country_name: 'United Kingdom', publisher_count: 1 },
+            ],
+            publishers: [
+              { name: 'The Hindu', parent_organization: 'The Hindu Group', country_code: 'IN', country_name: 'India', is_indian: true, article_count: 2, ownership_known: true },
+              { name: 'BBC News', parent_organization: 'BBC', country_code: 'UK', country_name: 'United Kingdom', is_indian: false, article_count: 1, ownership_known: true },
+            ],
+            related_articles: [
+              {
+                title: 'BBC follow-up report',
+                link: 'https://feeds.bbci.co.uk/story-1',
+                source: 'BBC News',
+                parent_organization: 'BBC',
+                country_code: 'UK',
+                country_name: 'United Kingdom',
+                is_indian: false,
+                published: '2026-12-20T12:00:00Z',
+              },
+            ],
+            limited_coverage: false,
+            notice: 'Coverage count reflects reporting breadth across collected sources, not factual accuracy or credibility.',
+            last_updated: '2026-12-20T12:05:00Z',
+          })
+        );
+      }
+      if (urlStr.includes('/articles/timeline')) {
+        return Promise.resolve(
+          jsonResponse({
+            article_id: null,
+            status: 'completed',
+            source_count: 2,
+            has_ai_context: false,
+            insufficient_data: false,
+            events: [
+              {
+                event_id: 'evt_1',
+                timestamp: '2026-12-18T10:00:00Z',
+                headline: 'Draft bill introduced',
+                summary: 'Initial proposal tabled.',
+                development_type: 'initial',
+                confirmation_status: 'single_source',
+                publishers: ['The Hindu'],
+                supporting_articles: [
+                  { title: 'Draft bill introduced', link: 'https://www.thehindu.com/draft', source: 'The Hindu', published: '2026-12-18T10:00:00Z' },
+                ],
+                is_latest: false,
+              },
+              {
+                event_id: 'evt_2',
+                timestamp: '2026-12-20T12:00:00Z',
+                headline: 'Bill approved after debate',
+                summary: 'Passed by majority vote.',
+                development_type: 'update',
+                confirmation_status: 'multiple_sources',
+                publishers: ['BBC News', 'The Hindu'],
+                supporting_articles: [
+                  { title: 'Bill approved', link: 'https://feeds.bbci.co.uk/story-1', source: 'BBC News', published: '2026-12-20T12:00:00Z' },
+                ],
+                is_latest: true,
+              },
+            ],
+            context: {},
+          })
+        );
+      }
+      if (urlStr.includes('/articles/analyze')) {
+        return Promise.resolve(
+          jsonResponse({
+            article_id: 1,
+            status: 'completed',
+            summary: 'Concise neutral summary.',
+            bias_score: 12,
+            is_political: false,
+            key_indicators: [],
+          })
+        );
+      }
+      if (urlStr.includes('/homepage')) {
+        return Promise.resolve(
+          jsonResponse({
+            query: 'Top Stories',
+            total_articles: 1,
+            skip: 0,
+            limit: 15,
+            articles: [
+              {
+                id: null,
+                title: 'Parliament passes privacy bill',
+                link: 'https://www.thehindu.com/story-1',
+                published: '2026-12-20T12:00:00Z',
+                source: 'The Hindu',
+              },
+            ],
+            available_publishers: ['BBC News', 'The Hindu'],
+            available_countries: ['IN', 'UK'],
+          })
+        );
+      }
+      if (urlStr.includes('/categories')) {
+        return Promise.resolve(jsonResponse({ default_category: 'latest', categories: [] }));
+      }
+      return Promise.resolve(jsonResponse({ images: {}, images_by_link: {}, pending_links: [], failed_links: [] }));
+    });
+
+    render(<App />);
+    await screen.findByText('Parliament passes privacy bill');
+
+    // Apply publisher country filter -> URL syncs & active pill renders
+    fireEvent.change(screen.getByLabelText('Publisher country'), { target: { value: 'IN' } });
+    await waitFor(() => {
+      expect(window.location.search).toContain('country=IN');
+    });
+    expect(screen.getByRole('button', { name: /Publisher: India ×/i })).toBeInTheDocument();
+
+    // Open article -> Coverage Diversity & Story Timeline render
+    fireEvent.click(screen.getByText('Parliament passes privacy bill'));
+    await screen.findByText('Coverage Diversity');
+    await screen.findByText('Story Timeline & Context');
+    await screen.findByText('Bill approved after debate');
+    expect(screen.getByText('Passed by majority vote.')).toBeInTheDocument();
+
+    // Expand earlier timeline entry
+    fireEvent.click(screen.getByText('Draft bill introduced'));
+    expect(screen.getByText('Initial proposal tabled.')).toBeInTheDocument();
+
+    // Expand related coverage articles
+    fireEvent.click(screen.getByRole('button', { name: /View 1 related article/i }));
+    expect(screen.getByText('BBC follow-up report')).toBeInTheDocument();
   });
 });

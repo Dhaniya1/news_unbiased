@@ -27,6 +27,12 @@ from ai_analyzer import (
     get_active_gemini_model,
     scrub_sensitive_text,
 )
+from article_filters import (
+    apply_filters_and_sort,
+    collect_available_facets,
+    has_active_filters,
+    parse_filter_params,
+)
 from audio_briefing_engine import (
     ALLOWED_DURATION_TYPES,
     BRIEFING_VERSION,
@@ -69,6 +75,10 @@ from comparison_engine import (
     hydrate_compared_articles,
     normalize_headline_for_dedup,
 )
+from coverage_engine import (
+    InMemoryCoverageCache,
+    compute_coverage_diversity,
+)
 from dependencies import get_db
 from fact_check_engine import (
     FACT_CHECK_VERSION,
@@ -86,6 +96,7 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.responses import JSONResponse
 from image_extractor import (
     build_safe_opener,
@@ -100,6 +111,7 @@ from models import (
     ArticleComparison,
     ArticleFactCheck,
     Articles,
+    ArticleTimeline,
     AudioBriefing,
     User,
 )
@@ -114,8 +126,11 @@ from schemas import (
     ArticleAnalysisResponse,
     ArticleAnalyzeRequest,
     ArticleComparisonResponse,
+    ArticleCoverageResponse,
     ArticleFactCheckResponse,
     ArticleImagesResponse,
+    ArticleTimelineRequest,
+    ArticleTimelineResponse,
     AudioBriefingResponse,
     AuthConfigResponse,
     AuthResponse,
@@ -126,6 +141,11 @@ from schemas import (
     SearchResponse,
     SignupRequest,
     UserResponse,
+)
+from timeline_engine import (
+    TIMELINE_VERSION,
+    build_story_timeline_events,
+    generate_story_timeline_context,
 )
 from sqlalchemy import DateTime, case, cast, func, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -158,6 +178,7 @@ _rss_feed_cache = InMemoryRSSCache(
 )
 _rss_query_cache = _rss_feed_cache
 _rss_feed_store = InMemoryFeedStore(max_feeds=200, max_items_per_feed=30)
+_coverage_cache = InMemoryCoverageCache(ttl_seconds=180.0, max_entries=300)
 _rss_image_cache = InMemoryImageCache(max_size=1000)
 _rss_image_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="rss-img")
 _cold_fetch_locks: dict[str, threading.Lock] = {}
@@ -1258,6 +1279,111 @@ def health_check():
     return {"status": "ok"}
 
 
+def _get_coverage_pool(db: Session | None = None, extra_items: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Collect deduplicated articles from cached direct feeds, homepage cache, and optional DB."""
+    pool: list[dict[str, Any]] = []
+    seen_canonicals: set[str] = set()
+
+    def _add(item: dict[str, Any]) -> None:
+        link = (item.get("link") or "").strip()
+        if not link:
+            return
+        canon = canonicalize_article_url(link) or link
+        if canon in seen_canonicals:
+            return
+        seen_canonicals.add(canon)
+        pool.append(item)
+
+    if extra_items:
+        for item in extra_items:
+            if isinstance(item, dict):
+                _add(item)
+
+    for item in _rss_feed_store.get_items_for_feeds([f.id for f in DIRECT_FEED_REGISTRY]):
+        _add(item)
+
+    hp = _rss_feed_cache.get(_HOMEPAGE_CACHE_KEY)
+    if hp and hp.items:
+        for item in hp.items:
+            _add(item)
+
+    if db is not None:
+        try:
+            recent_rows = (
+                db.query(Articles.title, Articles.link, Articles.published, Articles.content, Articles.img_url)
+                .order_by(Articles.id.desc())
+                .limit(200)
+                .all()
+            )
+            for row in recent_rows:
+                _add(
+                    {
+                        "title": row.title,
+                        "link": row.link,
+                        "published": row.published,
+                        "content": row.content,
+                        "img_url": row.img_url,
+                        "source": None,
+                    }
+                )
+        except SQLAlchemyError:
+            db.rollback()
+            logger.debug("Skipped DB rows while building coverage pool", exc_info=True)
+
+    return pool
+
+
+def _get_analyzed_canonical_links(db: Session, items: list[dict[str, Any]]) -> set[str]:
+    """Batch-check which articles in `items` already have a completed AI analysis."""
+    lookup_links: list[str] = []
+    for item in items:
+        link = (item.get("link") or "").strip()
+        if not link:
+            continue
+        lookup_links.append(link)
+        canon = canonicalize_article_url(link)
+        if canon and canon != link:
+            lookup_links.append(canon)
+    if not lookup_links:
+        return set()
+    unique_links = list(dict.fromkeys(lookup_links))
+    analyzed: set[str] = set()
+    try:
+        _ensure_analysis_table_once(db)
+        for start in range(0, len(unique_links), 200):
+            chunk = unique_links[start : start + 200]
+            rows = (
+                db.query(Articles.link)
+                .join(ArticleAnalysis, ArticleAnalysis.article_id == Articles.id)
+                .filter(
+                    Articles.link.in_(chunk),
+                    ArticleAnalysis.status == "completed",
+                )
+                .all()
+            )
+            for (link,) in rows:
+                if link:
+                    analyzed.add(link)
+                    analyzed.add(canonicalize_article_url(link) or link)
+    except SQLAlchemyError:
+        db.rollback()
+        logger.debug("Skipped analyzed-link lookup", exc_info=True)
+    return analyzed
+
+
+def _serialize_filters_applied(filters: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "publishers": filters.get("publishers") or [],
+        "country": filters.get("country"),
+        "date_range": filters.get("date_range"),
+        "date_from": filters.get("raw_date_from"),
+        "date_to": filters.get("raw_date_to"),
+        "has_image": bool(filters.get("has_image")),
+        "has_analysis": bool(filters.get("has_analysis")),
+        "sort": filters.get("sort") or "newest",
+    }
+
+
 @app.get("/homepage", response_model=SearchResponse)
 def homepage(
     request: Request,
@@ -1266,9 +1392,28 @@ def homepage(
     limit: int = Query(
         15, ge=1, le=100, description="Maximum number of articles to return"
     ),
+    publishers: str | None = Query(default=None, max_length=1000),
+    country: str | None = Query(default=None, max_length=16),
+    date_range: str | None = Query(default=None, max_length=16),
+    date_from: str | None = Query(default=None, max_length=64),
+    date_to: str | None = Query(default=None, max_length=64),
+    has_image: bool | None = Query(default=None),
+    has_analysis: bool | None = Query(default=None),
+    sort: str = Query("newest", description="Sort order"),
     db: Session = Depends(get_db),
 ):
     check_rate_limit("homepage", get_client_ip(request), limit=60, window_seconds=60.0)
+    filters = parse_filter_params(
+        publishers=publishers,
+        country=country,
+        date_range=date_range,
+        date_from=date_from,
+        date_to=date_to,
+        has_image=has_image,
+        has_analysis=has_analysis,
+        sort=sort,
+        allow_relevance=False,
+    )
     all_items, from_cache, is_stale, _, _ = _get_feed_items_swr(
         _HOMEPAGE_CACHE_KEY,
         _HOMEPAGE_RSS_URL,
@@ -1276,18 +1421,43 @@ def homepage(
         direct_rss_feeds=HOMEPAGE_DIRECT_RSS_FEEDS,
         feed_configs=get_homepage_feeds(),
     )
-    page_items = _overlay_cached_images(all_items[skip : skip + limit])
-    _schedule_rss_image_enrichment(background_tasks, db, page_items, all_items)
+    available_publishers, available_countries = collect_available_facets(all_items)
+    if has_active_filters(filters):
+        analyzed_links = (
+            _get_analyzed_canonical_links(db, all_items)
+            if filters["has_analysis"]
+            else None
+        )
+        cov_pool = (
+            _get_coverage_pool(extra_items=all_items)
+            if filters["sort"] == "most_covered"
+            else None
+        )
+        filtered_items = apply_filters_and_sort(
+            all_items,
+            filters,
+            analyzed_links=analyzed_links,
+            coverage_pool=cov_pool,
+        )
+    else:
+        filtered_items = all_items
+
+    page_items = _overlay_cached_images(filtered_items[skip : skip + limit])
+    _schedule_rss_image_enrichment(background_tasks, db, page_items, filtered_items)
 
     return {
         "query": "Top Stories",
         "new_articles_saved": 0,
-        "total_articles": len(all_items),
+        "total_articles": len(filtered_items),
         "skip": skip,
         "limit": limit,
         "articles": page_items,
         "stale": is_stale,
         "cached": from_cache,
+        "sort": filters["sort"],
+        "available_publishers": available_publishers,
+        "available_countries": available_countries,
+        "filters_applied": _serialize_filters_applied(filters),
     }
 
 
@@ -1311,7 +1481,14 @@ def get_category_articles(
     limit: int = Query(
         15, ge=1, le=100, description="Maximum number of articles to return"
     ),
-    sort: str = Query("newest", description="Sort order: newest or relevance"),
+    sort: str = Query("newest", description="Sort order: newest, oldest, publisher, most_covered, or relevance"),
+    publishers: str | None = Query(default=None, max_length=1000),
+    country: str | None = Query(default=None, max_length=16),
+    date_range: str | None = Query(default=None, max_length=16),
+    date_from: str | None = Query(default=None, max_length=64),
+    date_to: str | None = Query(default=None, max_length=64),
+    has_image: bool | None = Query(default=None),
+    has_analysis: bool | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
     check_rate_limit(
@@ -1324,12 +1501,18 @@ def get_category_articles(
             detail=f"Unknown news category: {category!r}.",
         )
 
-    sort_mode = (sort or "newest").strip().lower()
-    if sort_mode not in ("newest", "relevance"):
-        raise HTTPException(
-            status_code=422,
-            detail="Unsupported sort option. Choose 'newest' or 'relevance'.",
-        )
+    filters = parse_filter_params(
+        publishers=publishers,
+        country=country,
+        date_range=date_range,
+        date_from=date_from,
+        date_to=date_to,
+        has_image=has_image,
+        has_analysis=has_analysis,
+        sort=sort,
+        allow_relevance=True,
+    )
+    sort_mode = filters["sort"]
 
     cache_key = f"category:{category_cfg.id}"
     rss_url = build_category_rss_url(category_cfg)
@@ -1342,15 +1525,24 @@ def get_category_articles(
         feed_configs=get_category_feeds(category_cfg.id),
     )
 
-    ordered_items = list(all_items)
-    if sort_mode == "relevance" and ordered_items:
-        ordered_items.sort(
-            key=lambda item: (
-                score_category_article(category_cfg, item),
-                _published_sort_timestamp(item.get("published")),
-            ),
-            reverse=True,
-        )
+    available_publishers, available_countries = collect_available_facets(all_items)
+    analyzed_links = (
+        _get_analyzed_canonical_links(db, all_items)
+        if filters["has_analysis"]
+        else None
+    )
+    cov_pool = (
+        _get_coverage_pool(extra_items=all_items)
+        if sort_mode == "most_covered"
+        else None
+    )
+    ordered_items = apply_filters_and_sort(
+        all_items,
+        filters,
+        analyzed_links=analyzed_links,
+        coverage_pool=cov_pool,
+        relevance_score_fn=lambda item: score_category_article(category_cfg, item),
+    )
 
     page_items = _overlay_cached_images(ordered_items[skip : skip + limit])
     _schedule_rss_image_enrichment(background_tasks, db, page_items, ordered_items)
@@ -1366,6 +1558,9 @@ def get_category_articles(
         "articles": page_items,
         "stale": is_stale,
         "cached": from_cache,
+        "available_publishers": available_publishers,
+        "available_countries": available_countries,
+        "filters_applied": _serialize_filters_applied(filters),
     }
 
 
@@ -1536,6 +1731,14 @@ def search(
     limit: int = Query(
         20, ge=1, le=100, description="Maximum number of articles to return"
     ),
+    publishers: str | None = Query(default=None, max_length=1000),
+    country: str | None = Query(default=None, max_length=16),
+    date_range: str | None = Query(default=None, max_length=16),
+    date_from: str | None = Query(default=None, max_length=64),
+    date_to: str | None = Query(default=None, max_length=64),
+    has_image: bool | None = Query(default=None),
+    has_analysis: bool | None = Query(default=None),
+    sort: str = Query("newest", description="Sort order"),
     db: Session = Depends(get_db),
 ):
     check_rate_limit("search", get_client_ip(request), limit=60, window_seconds=60.0)
@@ -1545,6 +1748,17 @@ def search(
         raise HTTPException(
             status_code=422, detail="Query parameter must not be empty or whitespace."
         )
+    filters = parse_filter_params(
+        publishers=publishers,
+        country=country,
+        date_range=date_range,
+        date_from=date_from,
+        date_to=date_to,
+        has_image=has_image,
+        has_analysis=has_analysis,
+        sort=sort,
+        allow_relevance=True,
+    )
 
     cache_key = f"query:{cleaned_query.lower()}"
     if (
@@ -1561,8 +1775,39 @@ def search(
         )
 
     if all_items or not is_stale:
-        page_items = _overlay_cached_images(all_items[skip : skip + limit])
-        _schedule_rss_image_enrichment(background_tasks, db, page_items, all_items)
+        available_publishers, available_countries = collect_available_facets(all_items)
+        query_lower_tokens = [
+            tok for tok in re.findall(r"[a-z0-9]+", cleaned_query.lower()) if len(tok) >= 2
+        ]
+
+        def _search_rel(item: dict[str, Any]) -> int:
+            t_low = (item.get("title") or "").lower()
+            c_low = (item.get("content") or "").lower()
+            return sum((3 if tok in t_low else 0) + (1 if tok in c_low else 0) for tok in query_lower_tokens)
+
+        if has_active_filters(filters):
+            analyzed_links = (
+                _get_analyzed_canonical_links(db, all_items)
+                if filters["has_analysis"]
+                else None
+            )
+            cov_pool = (
+                _get_coverage_pool(extra_items=all_items)
+                if filters["sort"] == "most_covered"
+                else None
+            )
+            filtered_items = apply_filters_and_sort(
+                all_items,
+                filters,
+                analyzed_links=analyzed_links,
+                coverage_pool=cov_pool,
+                relevance_score_fn=_search_rel,
+            )
+        else:
+            filtered_items = all_items
+
+        page_items = _overlay_cached_images(filtered_items[skip : skip + limit])
+        _schedule_rss_image_enrichment(background_tasks, db, page_items, filtered_items)
         total_ms = (time.perf_counter() - t_total0) * 1000.0
         logger.info(
             "SEARCH_PROFILE query=%r skip=%d limit=%d cache_hit=%s stale=%s total=%d | "
@@ -1572,7 +1817,7 @@ def search(
             limit,
             from_cache,
             is_stale,
-            len(all_items),
+            len(filtered_items),
             rss_request_ms,
             rss_parse_ms,
             total_ms,
@@ -1580,12 +1825,16 @@ def search(
         return {
             "query": cleaned_query,
             "new_articles_saved": 0,
-            "total_articles": len(all_items),
+            "total_articles": len(filtered_items),
             "skip": skip,
             "limit": limit,
             "articles": page_items,
             "stale": is_stale,
             "cached": from_cache,
+            "sort": filters["sort"],
+            "available_publishers": available_publishers,
+            "available_countries": available_countries,
+            "filters_applied": _serialize_filters_applied(filters),
         }
 
     # Resilience fallback: if RSS fails and cache is cold, fall back to saved DB articles.
@@ -3743,3 +3992,360 @@ def get_audio_briefing_by_id(
         raise HTTPException(status_code=404, detail="Audio briefing not found.")
 
     return _serialize_briefing(record, cached=(record.status == "completed"))
+
+
+# ---------------------------------------------------------------------------
+# Feature 1: Coverage Diversity Indicator
+# ---------------------------------------------------------------------------
+
+
+@app.post("/articles/coverage", response_model=ArticleCoverageResponse)
+def get_article_coverage(
+    payload: ArticleTimelineRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    check_rate_limit("coverage", get_client_ip(request), limit=60, window_seconds=60.0)
+    raw_link = payload.link.strip()
+    if not is_valid_public_image_url(raw_link):
+        raise HTTPException(
+            status_code=422,
+            detail="Please provide a valid public HTTP/HTTPS article link.",
+        )
+
+    if not payload.force:
+        cached = _coverage_cache.get(raw_link)
+        if cached is not None:
+            return cached
+
+    anchor = {
+        "title": (payload.title or "").strip(),
+        "link": raw_link,
+        "published": payload.published,
+        "content": payload.content or "",
+        "img_url": payload.img_url,
+        "source": payload.source,
+    }
+    pool = _get_coverage_pool(db=db)
+    result = compute_coverage_diversity(anchor, pool)
+    _coverage_cache.set(raw_link, result)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Feature 2: Story Timeline and Context
+# ---------------------------------------------------------------------------
+
+_ensured_timeline_binds: set[int] = set()
+_timeline_table_lock = threading.Lock()
+_active_timeline_jobs: set[int] = set()
+_timeline_jobs_lock = threading.Lock()
+
+
+def _ensure_timeline_table_once(db: Session) -> None:
+    bind = db.get_bind()
+    bind_id = id(bind)
+    if bind_id in _ensured_timeline_binds:
+        return
+    with _timeline_table_lock:
+        if bind_id in _ensured_timeline_binds:
+            return
+        ArticleTimeline.__table__.create(bind=bind, checkfirst=True)
+        _ensured_timeline_binds.add(bind_id)
+
+
+def _serialize_timeline_record(
+    record: ArticleTimeline,
+    *,
+    cached: bool = False,
+) -> dict[str, Any]:
+    try:
+        events = json.loads(record.events_json or "[]")
+        if not isinstance(events, list):
+            events = []
+    except json.JSONDecodeError:
+        events = []
+    try:
+        context = json.loads(record.context_json or "{}")
+        if not isinstance(context, dict):
+            context = {}
+    except json.JSONDecodeError:
+        context = {}
+
+    has_ai_context = bool(
+        context.get("what_happened")
+        or context.get("why_it_matters")
+        or context.get("what_changed_recently")
+    )
+    source_links = {
+        a.get("link")
+        for evt in events
+        for a in (evt.get("supporting_articles") or [])
+        if isinstance(a, dict) and a.get("link")
+    }
+    insufficient = len(source_links) < 2
+    notice = (
+        "Limited source material available. Showing source-backed reporting without speculative timeline claims."
+        if insufficient
+        else None
+    )
+    return {
+        "article_id": record.article_id,
+        "status": record.status or "completed",
+        "timeline_version": record.timeline_version or TIMELINE_VERSION,
+        "source_hash": record.source_hash,
+        "source_count": len(source_links),
+        "model_name": record.model_name,
+        "error_message": record.error_message,
+        "has_ai_context": has_ai_context,
+        "insufficient_data": insufficient,
+        "notice": notice,
+        "events": events,
+        "context": context,
+        "cached": cached,
+    }
+
+
+def _run_article_timeline_job(
+    session_factory: sessionmaker,
+    article_id: int,
+    events: list[dict[str, Any]],
+    source_hash: str,
+    user_api_key: str,
+) -> None:
+    try:
+        enriched_events, context = generate_story_timeline_context(events, user_api_key)
+        model_name = get_active_gemini_model()
+        now = datetime.now(UTC)
+
+        db = session_factory()
+        try:
+            record = (
+                db.query(ArticleTimeline)
+                .filter(ArticleTimeline.article_id == article_id)
+                .first()
+            )
+            if record is None:
+                record = ArticleTimeline(article_id=article_id)
+                db.add(record)
+            record.status = "completed"
+            record.timeline_version = TIMELINE_VERSION
+            record.source_hash = source_hash
+            record.model_name = model_name
+            record.error_message = None
+            record.events_json = json.dumps(enriched_events)
+            record.context_json = json.dumps(context)
+            record.updated_at = now
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+            logger.exception("Failed saving timeline for article id=%s", article_id)
+        finally:
+            db.close()
+    except Exception as exc:
+        safe_msg = format_safe_public_error(
+            exc, "Unable to generate story timeline context right now."
+        )
+        logger.warning("Background timeline failed for article id=%s: %s", article_id, safe_msg)
+        db = session_factory()
+        try:
+            record = (
+                db.query(ArticleTimeline)
+                .filter(ArticleTimeline.article_id == article_id)
+                .first()
+            )
+            if record is not None:
+                record.status = "failed"
+                record.error_message = safe_msg
+                record.updated_at = datetime.now(UTC)
+                db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+        finally:
+            db.close()
+    finally:
+        with _timeline_jobs_lock:
+            _active_timeline_jobs.discard(article_id)
+
+
+@app.post("/articles/timeline", response_model=ArticleTimelineResponse)
+def get_or_generate_article_timeline(
+    payload: ArticleTimelineRequest,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    check_rate_limit("timeline", get_client_ip(request), limit=40, window_seconds=60.0)
+    raw_link = payload.link.strip()
+    if not is_valid_public_image_url(raw_link):
+        raise HTTPException(
+            status_code=422,
+            detail="Please provide a valid public HTTP/HTTPS article link.",
+        )
+
+    anchor = {
+        "title": (payload.title or "").strip(),
+        "link": raw_link,
+        "published": payload.published,
+        "content": payload.content or "",
+        "img_url": payload.img_url,
+        "source": payload.source,
+    }
+    pool = _get_coverage_pool(db=db)
+    events, sources, source_hash = build_story_timeline_events(anchor, pool)
+    insufficient = len(sources) < 2
+
+    # Check if an existing persisted AI-enriched timeline is already cached for this article.
+    canon = canonicalize_article_url(raw_link) or raw_link
+    existing_article = (
+        db.query(Articles).filter(Articles.link.in_(list(dict.fromkeys([raw_link, canon])))).first()
+    )
+    if existing_article is not None:
+        _ensure_timeline_table_once(db)
+        existing_tl = (
+            db.query(ArticleTimeline)
+            .filter(ArticleTimeline.article_id == existing_article.id)
+            .first()
+        )
+        if (
+            existing_tl is not None
+            and existing_tl.status == "completed"
+            and existing_tl.timeline_version == TIMELINE_VERSION
+            and (not payload.force)
+            and existing_tl.source_hash == source_hash
+        ):
+            return _serialize_timeline_record(existing_tl, cached=True)
+
+    # Free, instant source-backed chronological timeline when AI context isn't requested.
+    if not payload.generate_context or insufficient:
+        return {
+            "article_id": existing_article.id if existing_article else None,
+            "status": "completed",
+            "timeline_version": TIMELINE_VERSION,
+            "source_hash": source_hash,
+            "source_count": len(sources),
+            "model_name": None,
+            "error_message": None,
+            "has_ai_context": False,
+            "insufficient_data": insufficient,
+            "notice": (
+                "Insufficient related developments available for a multi-step story timeline."
+                if insufficient
+                else "Chronological timeline built from collected publisher reports. Generate AI context for deeper explanation."
+            ),
+            "events": events,
+            "context": {},
+            "cached": False,
+        }
+
+    # AI context generation requires an authenticated user with their own Gemini API key.
+    auth_header = (request.headers.get("authorization") or "").strip()
+    parts = auth_header.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Sign in to generate AI story context.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    current_user = get_current_user(
+        credentials=HTTPAuthorizationCredentials(scheme=parts[0], credentials=parts[1].strip()),
+        db=db,
+    )
+    user_api_key = _require_user_api_key(current_user)
+
+    article = _get_or_create_article_on_demand(
+        db,
+        ArticleAnalyzeRequest(
+            title=payload.title,
+            link=payload.link,
+            published=payload.published,
+            content=payload.content,
+            img_url=payload.img_url,
+            force=payload.force,
+        ),
+    )
+    _ensure_timeline_table_once(db)
+    record = (
+        db.query(ArticleTimeline)
+        .filter(ArticleTimeline.article_id == article.id)
+        .first()
+    )
+    if (
+        record is not None
+        and record.status == "completed"
+        and record.timeline_version == TIMELINE_VERSION
+        and record.source_hash == source_hash
+        and not payload.force
+    ):
+        return _serialize_timeline_record(record, cached=True)
+
+    with _timeline_jobs_lock:
+        already_running = article.id in _active_timeline_jobs
+        if not already_running:
+            _active_timeline_jobs.add(article.id)
+
+    if record is None:
+        record = ArticleTimeline(
+            article_id=article.id,
+            status="pending",
+            timeline_version=TIMELINE_VERSION,
+            source_hash=source_hash,
+            events_json=json.dumps(events),
+            context_json="{}",
+        )
+        db.add(record)
+    elif not already_running:
+        record.status = "pending"
+        record.source_hash = source_hash
+        record.error_message = None
+        record.events_json = json.dumps(events)
+        record.updated_at = datetime.now(UTC)
+    db.commit()
+    db.refresh(record)
+
+    if not already_running:
+        session_factory = sessionmaker(
+            bind=db.get_bind(),
+            autoflush=False,
+            autocommit=False,
+            expire_on_commit=False,
+        )
+        background_tasks.add_task(
+            _run_article_timeline_job,
+            session_factory,
+            article.id,
+            events,
+            source_hash,
+            user_api_key,
+        )
+
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content=_serialize_timeline_record(record, cached=False),
+    )
+
+
+@app.get("/articles/{article_id}/timeline", response_model=ArticleTimelineResponse)
+def get_article_timeline_by_id(
+    article_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    check_rate_limit("timeline_read", str(current_user.id), limit=60, window_seconds=60.0)
+    try:
+        _ensure_timeline_table_once(db)
+        record = (
+            db.query(ArticleTimeline)
+            .filter(ArticleTimeline.article_id == article_id)
+            .first()
+        )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error loading timeline for article id=%s", article_id)
+        raise HTTPException(
+            status_code=500, detail="Database error while loading story timeline."
+        ) from exc
+
+    if record is None:
+        raise HTTPException(status_code=404, detail="Story timeline not found.")
+    return _serialize_timeline_record(record, cached=(record.status == "completed"))

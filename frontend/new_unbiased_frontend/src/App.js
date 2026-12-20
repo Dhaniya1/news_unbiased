@@ -29,9 +29,106 @@ import {
   isSpeechSynthesisSupported,
 } from './audio/ttsPlayer';
 import logo from './assets/logo.jpg';
+import {
+  CoverageDiversitySection,
+  StoryTimelineSection,
+} from './components/CoverageAndTimeline';
+import { FilterSortBar, ViewModeToggle } from './components/FeedToolbar';
 import './App.css';
 
 const PAGE_SIZE = 15;
+const VIEW_MODE_STORAGE_KEY = 'news_unbiased_view_mode';
+const ALLOWED_VIEW_MODES = ['cards', 'list', 'headlines'];
+const DEFAULT_FILTERS = {
+  publishers: [],
+  country: '',
+  dateRange: '',
+  dateFrom: '',
+  dateTo: '',
+  hasImage: false,
+  hasAnalysis: false,
+  sort: 'newest',
+};
+
+function getInitialViewMode() {
+  try {
+    const saved = window.localStorage.getItem(VIEW_MODE_STORAGE_KEY);
+    if (ALLOWED_VIEW_MODES.includes(saved)) {
+      return saved;
+    }
+  } catch (err) {
+    // Ignore storage access errors.
+  }
+  return 'cards';
+}
+
+function readFiltersFromUrl() {
+  try {
+    const params = new URLSearchParams(window.location.search || '');
+    const pubsRaw = params.get('publishers') || params.get('publisher') || '';
+    const publishers = pubsRaw
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean);
+    return {
+      publishers,
+      country: (params.get('country') || '').trim().toUpperCase(),
+      dateRange: (params.get('date_range') || '').trim().toLowerCase(),
+      dateFrom: (params.get('date_from') || '').trim(),
+      dateTo: (params.get('date_to') || '').trim(),
+      hasImage: params.get('has_image') === 'true',
+      hasAnalysis: params.get('has_analysis') === 'true',
+      sort: (params.get('sort') || 'newest').trim().toLowerCase() || 'newest',
+    };
+  } catch (err) {
+    return { ...DEFAULT_FILTERS };
+  }
+}
+
+function syncFeedUrl({ mode, category, query, skip, filters }) {
+  try {
+    const params = new URLSearchParams();
+    if (mode === 'category' && category && category !== DEFAULT_CATEGORY_ID) {
+      params.set('category', category);
+    } else if (mode === 'search' && query) {
+      params.set('q', query);
+    }
+    if (skip > 0) {
+      params.set('skip', String(skip));
+    }
+    if (filters && Array.isArray(filters.publishers) && filters.publishers.length > 0) {
+      params.set('publishers', filters.publishers.join(','));
+    }
+    if (filters && filters.country) {
+      params.set('country', filters.country);
+    }
+    if (filters && filters.dateRange) {
+      params.set('date_range', filters.dateRange);
+    }
+    if (filters && filters.dateFrom) {
+      params.set('date_from', filters.dateFrom);
+    }
+    if (filters && filters.dateTo) {
+      params.set('date_to', filters.dateTo);
+    }
+    if (filters && filters.hasImage) {
+      params.set('has_image', 'true');
+    }
+    if (filters && filters.hasAnalysis) {
+      params.set('has_analysis', 'true');
+    }
+    if (filters && filters.sort && filters.sort !== 'newest') {
+      params.set('sort', filters.sort);
+    }
+    const qs = params.toString();
+    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}`;
+    if (`${window.location.pathname}${window.location.search}` !== nextUrl) {
+      window.history.replaceState(window.history.state, '', nextUrl);
+    }
+  } catch (err) {
+    // Ignore history API restrictions in non-browser test environments.
+  }
+}
 const MOBILE_ARTICLE_PAGE_QUERY = '(max-width: 768px)';
 const CATEGORY_CLIENT_CACHE_TTL_MS = 240_000;
 const THEME_STORAGE_KEY = 'news_unbiased_theme';
@@ -438,7 +535,14 @@ function AuthModal({
   );
 }
 
-function ArticleCard({ article, isSelected, searchRevision, eagerLoad = true, onSelect }) {
+function ArticleCard({
+  article,
+  isSelected,
+  searchRevision,
+  eagerLoad = true,
+  viewMode = 'cards',
+  onSelect,
+}) {
   const [imgFailed, setImgFailed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
   const imgRef = useRef(null);
@@ -461,15 +565,37 @@ function ArticleCard({ article, isSelected, searchRevision, eagerLoad = true, on
     setImgLoaded(false);
   }, [eagerLoad, imageUrl, searchRevision]);
 
+  if (viewMode === 'headlines') {
+    return (
+      <li className="article-grid-item is-headline-row">
+        <button
+          type="button"
+          className={`article-card article-card-button is-headline-view ${isSelected ? 'is-selected' : ''}`}
+          aria-pressed={isSelected}
+          onClick={() => onSelect(article)}
+        >
+          <span className="headline-view-title">{article.title || 'Untitled article'}</span>
+          <span className="headline-view-meta">
+            {source && <span className="article-source">{source}</span>}
+            <time className="article-date" dateTime={article.published || undefined}>
+              {formatPublishedDate(article.published)}
+            </time>
+            {isSelected && <span className="headline-active-dot" aria-label="Selected" />}
+          </span>
+        </button>
+      </li>
+    );
+  }
+
   return (
-    <li className="article-grid-item">
+    <li className={`article-grid-item ${viewMode === 'list' ? 'is-list-row' : ''}`}>
       <button
         type="button"
-        className={`article-card article-card-button ${isSelected ? 'is-selected' : ''}`}
+        className={`article-card article-card-button ${viewMode === 'list' ? 'is-list-view' : ''} ${isSelected ? 'is-selected' : ''}`}
         aria-pressed={isSelected}
         onClick={() => onSelect(article)}
       >
-        <div className="article-media">
+        <div className={`article-media ${viewMode === 'list' ? 'is-list-thumb' : ''}`}>
           {showImage ? (
             <>
               {!imgLoaded && <div className="article-image-shimmer" aria-hidden="true" />}
@@ -506,11 +632,13 @@ function ArticleCard({ article, isSelected, searchRevision, eagerLoad = true, on
 
           <h2 className="article-title">{article.title || 'Untitled article'}</h2>
 
-          <div className="article-card-footer">
-            <span className="card-cta">
-              {isSelected ? 'Viewing AI analysis' : 'AI summary & bias check'}
-            </span>
-          </div>
+          {viewMode !== 'list' && (
+            <div className="article-card-footer">
+              <span className="card-cta">
+                {isSelected ? 'Viewing AI analysis' : 'AI summary & bias check'}
+              </span>
+            </div>
+          )}
         </div>
       </button>
     </li>
@@ -1239,6 +1367,7 @@ function ArticleAnalysisPanel({
   factCheckStatusText,
   factCheckError,
   isSignedIn,
+  authToken = null,
   isMobilePage = false,
   onClose,
   onRetry,
@@ -1770,6 +1899,14 @@ function ArticleAnalysisPanel({
           </section>
         )}
 
+        <CoverageDiversitySection article={article} />
+        <StoryTimelineSection
+          article={article}
+          isSignedIn={isSignedIn}
+          authToken={authToken}
+          onRequireAuth={onOpenApiKeySetup}
+        />
+
         <div className="pane-footer">
           {isMobilePage && (
             <button
@@ -1820,6 +1957,14 @@ function App() {
   const [error, setError] = useState(null);
   const [hasSearched, setHasSearched] = useState(false);
   const [searchRevision, setSearchRevision] = useState(0);
+  const [viewMode, setViewMode] = useState(getInitialViewMode);
+  const [filters, setFilters] = useState(readFiltersFromUrl);
+  const [availablePublishers, setAvailablePublishers] = useState([]);
+  const [availableCountries, setAvailableCountries] = useState([]);
+  const filtersRef = useRef(filters);
+  useEffect(() => {
+    filtersRef.current = filters;
+  }, [filters]);
 
   const [selectedArticle, setSelectedArticle] = useState(null);
   const [analysisByKey, setAnalysisByKey] = useState({});
@@ -2234,12 +2379,13 @@ function App() {
     };
   }, [searchRevision]);
 
-  const runHomepageFeed = useCallback(async (nextSkip = 0) => {
+  const runHomepageFeed = useCallback(async (nextSkip = 0, filterOverride = null) => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    const activeFilters = filterOverride || filtersRef.current || DEFAULT_FILTERS;
 
     setLoading(true);
     setError(null);
@@ -2252,11 +2398,13 @@ function App() {
     setAnalysisStatusText(null);
     setAnalysisError(null);
     activeAnalysisKeyRef.current = null;
+    syncFeedUrl({ mode: 'homepage', skip: nextSkip, filters: activeFilters });
 
     try {
       const data = await fetchHomepageFeed({
         skip: nextSkip,
         limit: PAGE_SIZE,
+        filters: activeFilters,
         signal: controller.signal,
       });
 
@@ -2267,6 +2415,12 @@ function App() {
       setArticles(Array.isArray(data.articles) ? data.articles : []);
       setTotalArticles(typeof data.total_articles === 'number' ? data.total_articles : 0);
       setSkip(typeof data.skip === 'number' ? data.skip : nextSkip);
+      if (Array.isArray(data.available_publishers)) {
+        setAvailablePublishers(data.available_publishers);
+      }
+      if (Array.isArray(data.available_countries)) {
+        setAvailableCountries(data.available_countries);
+      }
       setHasSearched(true);
       setSearchRevision((prev) => prev + 1);
     } catch (err) {
@@ -2283,7 +2437,20 @@ function App() {
   }, []);
 
   useEffect(() => {
-    runHomepageFeed(0);
+    const params = new URLSearchParams(window.location.search || '');
+    const initialCat = (params.get('category') || '').trim().toLowerCase();
+    const initialQuery = (params.get('q') || '').trim();
+    const initialSkip = Math.max(0, Number.parseInt(params.get('skip') || '0', 10) || 0);
+    const initialFilters = readFiltersFromUrl();
+
+    if (initialQuery) {
+      setQueryInput(initialQuery);
+      runSearch(initialQuery, initialSkip, initialFilters);
+    } else if (initialCat && initialCat !== DEFAULT_CATEGORY_ID) {
+      runCategoryFeed(initialCat, initialSkip, { filterOverride: initialFilters });
+    } else {
+      runHomepageFeed(initialSkip, initialFilters);
+    }
     const catController = new AbortController();
     fetchCategories({ signal: catController.signal })
       .then((data) => {
@@ -2300,11 +2467,17 @@ function App() {
         // Keep built-in category registry if metadata fetch fails or aborts.
       });
     return () => catController.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runHomepageFeed]);
 
-  async function runCategoryFeed(categoryId, nextSkip = 0, { force = false } = {}) {
+  async function runCategoryFeed(
+    categoryId,
+    nextSkip = 0,
+    { force = false, filterOverride = null } = {}
+  ) {
+    const activeFilters = filterOverride || filtersRef.current || DEFAULT_FILTERS;
     if (!categoryId || categoryId === DEFAULT_CATEGORY_ID) {
-      runHomepageFeed(nextSkip);
+      runHomepageFeed(nextSkip, activeFilters);
       return;
     }
 
@@ -2327,9 +2500,18 @@ function App() {
     setAnalysisStatusText(null);
     setAnalysisError(null);
     activeAnalysisKeyRef.current = null;
+    syncFeedUrl({ mode: 'category', category: categoryId, skip: nextSkip, filters: activeFilters });
 
+    const hasCustomFilters = Boolean(
+      (activeFilters.publishers && activeFilters.publishers.length > 0) ||
+        activeFilters.country ||
+        activeFilters.dateRange ||
+        activeFilters.hasImage ||
+        activeFilters.hasAnalysis ||
+        (activeFilters.sort && activeFilters.sort !== 'newest')
+    );
     const cacheKey = `${categoryId}:${nextSkip}:newest`;
-    const cachedEntry = !force ? categoryCacheRef.current[cacheKey] : null;
+    const cachedEntry = !force && !hasCustomFilters ? categoryCacheRef.current[cacheKey] : null;
     if (
       cachedEntry &&
       Date.now() - cachedEntry.fetchedAt < CATEGORY_CLIENT_CACHE_TTL_MS
@@ -2341,6 +2523,12 @@ function App() {
         typeof cachedData.total_articles === 'number' ? cachedData.total_articles : 0
       );
       setSkip(typeof cachedData.skip === 'number' ? cachedData.skip : nextSkip);
+      if (Array.isArray(cachedData.available_publishers)) {
+        setAvailablePublishers(cachedData.available_publishers);
+      }
+      if (Array.isArray(cachedData.available_countries)) {
+        setAvailableCountries(cachedData.available_countries);
+      }
       setHasSearched(true);
       setSearchRevision((prev) => prev + 1);
       return;
@@ -2352,6 +2540,7 @@ function App() {
         category: categoryId,
         skip: nextSkip,
         limit: PAGE_SIZE,
+        filters: activeFilters,
         signal: controller.signal,
       });
 
@@ -2359,7 +2548,7 @@ function App() {
         return;
       }
 
-      if (data && Array.isArray(data.articles)) {
+      if (!hasCustomFilters && data && Array.isArray(data.articles)) {
         categoryCacheRef.current[cacheKey] = {
           data,
           fetchedAt: Date.now(),
@@ -2369,6 +2558,12 @@ function App() {
       setArticles(Array.isArray(data.articles) ? data.articles : []);
       setTotalArticles(typeof data.total_articles === 'number' ? data.total_articles : 0);
       setSkip(typeof data.skip === 'number' ? data.skip : nextSkip);
+      if (Array.isArray(data.available_publishers)) {
+        setAvailablePublishers(data.available_publishers);
+      }
+      if (Array.isArray(data.available_countries)) {
+        setAvailableCountries(data.available_countries);
+      }
       setHasSearched(true);
       setSearchRevision((prev) => prev + 1);
     } catch (err) {
@@ -2386,12 +2581,13 @@ function App() {
     }
   }
 
-  async function runSearch(searchQuery, nextSkip) {
+  async function runSearch(searchQuery, nextSkip, filterOverride = null) {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    const activeFilters = filterOverride || filtersRef.current || DEFAULT_FILTERS;
 
     setLoading(true);
     setError(null);
@@ -2404,12 +2600,14 @@ function App() {
     setAnalysisStatusText(null);
     setAnalysisError(null);
     activeAnalysisKeyRef.current = null;
+    syncFeedUrl({ mode: 'search', query: searchQuery, skip: nextSkip, filters: activeFilters });
 
     try {
       const data = await searchArticles({
         query: searchQuery,
         skip: nextSkip,
         limit: PAGE_SIZE,
+        filters: activeFilters,
         signal: controller.signal,
       });
 
@@ -2420,6 +2618,12 @@ function App() {
       setArticles(Array.isArray(data.articles) ? data.articles : []);
       setTotalArticles(typeof data.total_articles === 'number' ? data.total_articles : 0);
       setSkip(typeof data.skip === 'number' ? data.skip : nextSkip);
+      if (Array.isArray(data.available_publishers)) {
+        setAvailablePublishers(data.available_publishers);
+      }
+      if (Array.isArray(data.available_countries)) {
+        setAvailableCountries(data.available_countries);
+      }
       setHasSearched(true);
       setSearchRevision((prev) => prev + 1);
     } catch (err) {
@@ -2433,6 +2637,34 @@ function App() {
         setLoading(false);
       }
     }
+  }
+
+  function handleViewModeChange(nextMode) {
+    if (!ALLOWED_VIEW_MODES.includes(nextMode)) {
+      return;
+    }
+    setViewMode(nextMode);
+    try {
+      window.localStorage.setItem(VIEW_MODE_STORAGE_KEY, nextMode);
+    } catch (err) {
+      // Ignore storage write errors.
+    }
+  }
+
+  function handleFiltersChange(nextFilters) {
+    setFilters(nextFilters);
+    filtersRef.current = nextFilters;
+    if (feedMode === 'category' && activeCategory) {
+      runCategoryFeed(activeCategory, 0, { filterOverride: nextFilters });
+    } else if (feedMode === 'search' && activeQuery) {
+      runSearch(activeQuery, 0, nextFilters);
+    } else {
+      runHomepageFeed(0, nextFilters);
+    }
+  }
+
+  function handleResetFilters() {
+    handleFiltersChange({ ...DEFAULT_FILTERS });
   }
 
   async function loadArticleAnalysis(
@@ -3836,6 +4068,7 @@ function App() {
               factCheckStatusText={factCheckStatusText}
               factCheckError={factCheckError}
               isSignedIn={Boolean(currentUser)}
+              authToken={authToken}
               isMobilePage
               onClose={() => handleClosePanel()}
               onRetry={() => loadArticleAnalysis(selectedArticle, { force: true })}
@@ -3980,11 +4213,27 @@ function App() {
         )}
 
         {!loading && !error && hasSearched && articles.length === 0 && (
-          <div className="empty-state">
-            {feedMode === 'category'
-              ? `No articles are currently available in "${activeQuery}". Try another category or check back soon.`
-              : `No articles found for "${activeQuery}". Try a different search term.`}
-          </div>
+          <>
+            <FilterSortBar
+              filters={filters}
+              onChangeFilters={handleFiltersChange}
+              onResetFilters={handleResetFilters}
+              availablePublishers={availablePublishers}
+              availableCountries={availableCountries}
+              allowRelevance={feedMode === 'category' || feedMode === 'search'}
+            />
+            <div className="empty-state">
+              {feedMode === 'category'
+                ? filters.publishers.length > 0 ||
+                  filters.country ||
+                  filters.dateRange ||
+                  filters.hasImage ||
+                  filters.hasAnalysis
+                  ? `No articles match your current filters in "${activeQuery}". Try clearing filters or checking another category.`
+                  : `No articles are currently available in "${activeQuery}". Try another category or check back soon.`
+                : `No articles found for "${activeQuery}". Try clearing filters or using a different search term.`}
+            </div>
+          </>
         )}
 
         {articles.length > 0 && (
@@ -3997,9 +4246,19 @@ function App() {
                     Showing {startItem}&ndash;{endItem} of {totalArticles} stories
                   </span>
                 </div>
+                <ViewModeToggle viewMode={viewMode} onChange={handleViewModeChange} />
               </div>
 
-              <ul className="article-grid">
+              <FilterSortBar
+                filters={filters}
+                onChangeFilters={handleFiltersChange}
+                onResetFilters={handleResetFilters}
+                availablePublishers={availablePublishers}
+                availableCountries={availableCountries}
+                allowRelevance={feedMode === 'category' || feedMode === 'search'}
+              />
+
+              <ul className={`article-grid is-view-${viewMode}`}>
                 {articles.map((article, index) => {
                   const key = getArticleKey(article);
                   return (
@@ -4011,6 +4270,7 @@ function App() {
                       )}
                       searchRevision={searchRevision}
                       eagerLoad={index < 6}
+                      viewMode={viewMode}
                       onSelect={handleSelectArticle}
                     />
                   );
@@ -4058,6 +4318,7 @@ function App() {
                 factCheckStatusText={factCheckStatusText}
                 factCheckError={factCheckError}
                 isSignedIn={Boolean(currentUser)}
+                authToken={authToken}
                 onClose={handleClosePanel}
                 onRetry={() => loadArticleAnalysis(selectedArticle, { force: true })}
                 onReanalyze={() => loadArticleAnalysis(selectedArticle, { force: true })}

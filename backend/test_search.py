@@ -1460,7 +1460,9 @@ class AuthAndApiKeyTests(unittest.TestCase):
         )
         self.assertEqual(status, 201)
         token = signup_body["access_token"]
-        tampered = token[:-1] + ("A" if token[-1] != "A" else "B")
+        # Flip a middle signature character (last base64url char holds 2 unused padding bits)
+        sig_idx = len(token) - 6
+        tampered = token[:sig_idx] + ("A" if token[sig_idx] != "A" else "B") + token[sig_idx + 1 :]
 
         tampered_status, _ = call_asgi_request(
             "GET",
@@ -5358,6 +5360,319 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertEqual(items[1]["link"], "https://www.hindustantimes.com/cricket/squad-1")
         self.assertEqual(items[1]["img_url"], "https://images.hindustantimes.com/squad-1.jpg")
         _rss_feed_store.clear()
+
+    def test_coverage_diversity_grouping_parent_orgs_country_and_cache(self):
+        from coverage_engine import (
+            InMemoryCoverageCache,
+            compute_coverage_diversity,
+            resolve_publisher_metadata,
+        )
+
+        # Parent-org ownership accuracy: BBC News & BBC Sport share parent "BBC"; HT & Mint share "HT Media"
+        self.assertEqual(resolve_publisher_metadata("BBC News").parent_organization, "BBC")
+        self.assertEqual(resolve_publisher_metadata("BBC Sport").parent_organization, "BBC")
+        self.assertEqual(resolve_publisher_metadata("Hindustan Times").parent_organization, "HT Media")
+        self.assertEqual(resolve_publisher_metadata("Mint").parent_organization, "HT Media")
+
+        anchor = {
+            "title": "India EU trade pact finalized in Brussels summit",
+            "link": "https://www.thehindu.com/business/india-eu-pact-1",
+            "source": "The Hindu",
+            "published": "2026-12-20T12:00:00Z",
+            "content": "Negotiators from India and the European Union finalized the Brussels trade pact.",
+        }
+        pool = [
+            # Same event, different wording
+            {
+                "title": "Brussels summit concludes as New Delhi and EU seal trade pact",
+                "link": "https://feeds.bbci.co.uk/news/india-eu-pact",
+                "source": "BBC News",
+                "published": "2026-12-20T14:00:00Z",
+                "content": "India and the European Union completed the trade pact talks in Brussels.",
+            },
+            # Same parent org as BBC News (should NOT inflate independent parent orgs!)
+            {
+                "title": "India EU trade pact finalized in Brussels talks",
+                "link": "https://www.bbc.co.uk/sport/india-eu-pact-copy",
+                "source": "BBC Sport",
+                "published": "2026-12-20T14:30:00Z",
+                "content": "India and European Union trade pact concluded in Brussels.",
+            },
+            # Second article from The Hindu (distinct_publishers shouldn't count twice)
+            {
+                "title": "India EU trade pact finalized: key tariffs removed in Brussels",
+                "link": "https://www.thehindu.com/business/india-eu-pact-tariffs",
+                "source": "The Hindu",
+                "published": "2026-12-20T15:00:00Z",
+                "content": "Brussels trade pact between India and European Union lowers auto tariffs.",
+            },
+            # Indian publisher under HT Media
+            {
+                "title": "India and EU finalize Brussels trade pact agreement",
+                "link": "https://www.livemint.com/economy/india-eu-pact",
+                "source": "Mint",
+                "published": "2026-12-20T16:00:00Z",
+                "content": "New Delhi seals EU trade pact in Brussels.",
+            },
+            # Different year -> must NOT group with 2026 event
+            {
+                "title": "India EU trade pact finalized in Brussels summit 2022",
+                "link": "https://www.reuters.com/india-eu-2022",
+                "source": "Reuters",
+                "published": "2026-12-20T11:00:00Z",
+                "content": "Older 2022 trade pact summit.",
+            },
+            # Opinion headline -> must NOT mix with straight news
+            {
+                "title": "Opinion: Why modern trade deals rarely help small farmers",
+                "link": "https://www.theguardian.com/opinion/trade-farmers",
+                "source": "The Guardian",
+                "published": "2026-12-20T13:00:00Z",
+                "content": "A broad look at trade agreements globally.",
+            },
+            # Missing metadata / unrelated
+            {
+                "title": "Premier League weekend fixtures preview",
+                "link": "https://www.espn.com/soccer/preview",
+                "source": "ESPN",
+                "published": None,
+                "content": "Football fixtures across England.",
+            },
+        ]
+
+        cov = compute_coverage_diversity(anchor, pool)
+        self.assertEqual(cov["total_articles"], 5)  # anchor + 4 matching
+        self.assertEqual(cov["distinct_publishers"], 4)  # The Hindu, BBC News, BBC Sport, Mint
+        self.assertEqual(cov["distinct_parent_organizations"], 3)  # Hindu Group, BBC, HT Media
+        self.assertEqual(cov["indian_publishers"], 2)  # The Hindu, Mint
+        self.assertEqual(cov["international_publishers"], 2)  # BBC News, BBC Sport
+        self.assertFalse(cov["limited_coverage"])
+        self.assertEqual(cov["earliest_published"], "2026-12-20T12:00:00Z")
+        self.assertEqual(cov["latest_published"], "2026-12-20T16:00:00Z")
+
+        # Insufficient independent coverage (only BBC News + BBC Sport -> 1 parent org)
+        solo_cov = compute_coverage_diversity(
+            pool[0],
+            [pool[1]],
+        )
+        self.assertTrue(solo_cov["limited_coverage"])
+        self.assertIn("Limited independent coverage", solo_cov["notice"])
+
+        # Cache hit and reuse
+        cache = InMemoryCoverageCache(ttl_seconds=60.0, max_entries=5)
+        cache.set(anchor["link"], cov)
+        self.assertEqual(cache.get(anchor["link"] + "?utm_source=test")["distinct_publishers"], 4)
+        cache.clear()
+        self.assertIsNone(cache.get(anchor["link"]))
+
+        # API endpoint test
+        s_cov, b_cov = call_asgi_request(
+            "POST",
+            "/articles/coverage",
+            body={
+                "title": anchor["title"],
+                "link": anchor["link"],
+                "published": anchor["published"],
+                "content": anchor["content"],
+                "source": anchor["source"],
+            },
+        )
+        self.assertEqual(s_cov, 200)
+        self.assertIn("distinct_parent_organizations", b_cov)
+        self.assertIn("last_updated", b_cov)
+
+    def test_story_timeline_ordering_clustering_hash_and_ai_context_guardrails(self):
+        from timeline_engine import (
+            build_story_timeline_events,
+            generate_story_timeline_context,
+        )
+
+        anchor = {
+            "title": "Parliament passes Digital Privacy Bill after late vote",
+            "link": "https://www.thehindu.com/news/privacy-bill-passed",
+            "source": "The Hindu",
+            "published": "2026-12-20T18:00:00Z",
+            "content": "Lawmakers passed the Digital Privacy Bill following hours of debate.",
+        }
+        pool = [
+            # Initial development (earlier day)
+            {
+                "title": "Government tables Digital Privacy Bill draft in Parliament",
+                "link": "https://indianexpress.com/privacy-bill-tabled",
+                "source": "The Indian Express",
+                "published": "2026-12-18T10:00:00Z",
+                "content": "Cabinet introduced the Digital Privacy Bill in Parliament.",
+            },
+            # Duplicate coverage of the final passage (same development -> cluster together)
+            {
+                "title": "Digital Privacy Bill passed by Parliament after late night vote",
+                "link": "https://feeds.bbci.co.uk/news/privacy-bill-passed",
+                "source": "BBC News",
+                "published": "2026-12-20T19:00:00Z",
+                "content": "Parliament approved the Digital Privacy Bill late Sunday.",
+            },
+            # Unrelated article
+            {
+                "title": "Cricket test series opens in Sydney",
+                "link": "https://www.espn.com/cricket-sydney",
+                "source": "ESPN",
+                "published": "2026-12-19T08:00:00Z",
+                "content": "Teams prepare for first day.",
+            },
+        ]
+
+        events, sources, source_hash = build_story_timeline_events(anchor, pool)
+        self.assertEqual(len(sources), 3)
+        self.assertEqual(len(events), 2)
+        # Oldest first ordering
+        self.assertEqual(events[0]["timestamp"], "2026-12-18T10:00:00Z")
+        self.assertEqual(events[0]["development_type"], "initial")
+        self.assertEqual(events[1]["timestamp"], "2026-12-20T18:00:00Z")
+        self.assertEqual(events[1]["confirmation_status"], "multiple_sources")
+        self.assertTrue(events[1]["is_latest"])
+
+        # Adding a new development invalidates source_hash
+        events2, _, hash2 = build_story_timeline_events(
+            anchor,
+            [
+                *pool,
+                {
+                    "title": "President signs Digital Privacy Bill into law after Parliament vote",
+                    "link": "https://www.ndtv.com/privacy-bill-signed",
+                    "source": "NDTV",
+                    "published": "2026-12-21T09:00:00Z",
+                    "content": "Digital Privacy Bill signed into law following Parliament passage.",
+                },
+            ],
+        )
+        self.assertNotEqual(source_hash, hash2)
+        self.assertEqual(len(events2), 3)
+
+        # Mock Gemini context generation ignores out-of-range fabricated event indices
+        fake_gemini_body = json.dumps(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "events": [
+                                                {
+                                                    "index": 0,
+                                                    "summary": "Bill formally introduced.",
+                                                    "why_it_matters": "Starts legislative review.",
+                                                    "what_changed": "",
+                                                },
+                                                {
+                                                    "index": 99,
+                                                    "summary": "Hallucinated event.",
+                                                },
+                                            ],
+                                            "context": {
+                                                "what_happened": "Parliament passed the bill.",
+                                                "why_it_matters": "Establishes digital privacy rules.",
+                                                "what_happened_previously": "Draft was tabled Dec 18.",
+                                                "what_changed_recently": "Passed after late vote.",
+                                                "what_to_watch_next": "Enforcement timeline.",
+                                                "unresolved_questions": ["When do rules take effect?"],
+                                            },
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+        with patch("timeline_engine._post_gemini_json_keepalive", return_value=(200, fake_gemini_body)):
+            enriched, ctx = generate_story_timeline_context(events, "fake-key")
+        self.assertEqual(len(enriched), 2)
+        self.assertEqual(enriched[0]["summary"], "Bill formally introduced.")
+        self.assertEqual(ctx["what_happened"], "Parliament passed the bill.")
+        self.assertEqual(ctx["unresolved_questions"], ["When do rules take effect?"])
+
+        # Timeline endpoint returns source-backed timeline without AI key
+        s_tl, b_tl = call_asgi_request(
+            "POST",
+            "/articles/timeline",
+            body={
+                "title": anchor["title"],
+                "link": anchor["link"],
+                "published": anchor["published"],
+                "content": anchor["content"],
+                "source": anchor["source"],
+                "generate_context": False,
+            },
+        )
+        self.assertEqual(s_tl, 200)
+        self.assertIn("events", b_tl)
+
+    def test_article_filters_sorting_date_bounds_pagination_and_validation(self):
+        from datetime import datetime, timezone
+        from article_filters import apply_filters_and_sort, collect_available_facets, parse_filter_params
+
+        now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+        items = [
+            {
+                "title": "India policy announcement",
+                "link": "https://www.thehindu.com/a1",
+                "source": "The Hindu",
+                "published": "2026-12-20T10:00:00Z",
+                "img_url": "https://img.thehindu.com/a1.jpg",
+            },
+            {
+                "title": "UK parliament vote",
+                "link": "https://feeds.bbci.co.uk/a2",
+                "source": "BBC News",
+                "published": "2026-12-18T10:00:00Z",
+                "img_url": None,
+            },
+            {
+                "title": "US earnings rally",
+                "link": "https://www.cnbc.com/a3",
+                "source": "CNBC",
+                "published": "2026-12-10T10:00:00Z",
+                "img_url": "https://img.cnbc.com/a3.jpg",
+            },
+        ]
+
+        pubs, countries = collect_available_facets(items)
+        self.assertEqual(pubs, ["BBC News", "CNBC", "The Hindu"])
+        self.assertEqual(countries, ["IN", "UK", "US"])
+
+        # Combined publisher + image + date filter
+        f_combo = parse_filter_params(publishers="The Hindu,BBC News", country="IN", date_range="24h", has_image=True)
+        res_combo = apply_filters_and_sort(items, f_combo, now=now)
+        self.assertEqual([i["source"] for i in res_combo], ["The Hindu"])
+
+        # Custom date range
+        f_custom = parse_filter_params(date_range="custom", date_from="2026-12-15", date_to="2026-12-19")
+        res_custom = apply_filters_and_sort(items, f_custom, now=now)
+        self.assertEqual([i["source"] for i in res_custom], ["BBC News"])
+
+        # Sorting: oldest & publisher alphabetical
+        res_oldest = apply_filters_and_sort(items, parse_filter_params(sort="oldest"), now=now)
+        self.assertEqual([i["source"] for i in res_oldest], ["CNBC", "BBC News", "The Hindu"])
+        res_pub = apply_filters_and_sort(items, parse_filter_params(sort="publisher"), now=now)
+        self.assertEqual([i["source"] for i in res_pub], ["BBC News", "CNBC", "The Hindu"])
+
+        # Analyzed-only filter
+        res_analyzed = apply_filters_and_sort(
+            items,
+            parse_filter_params(has_analysis=True),
+            analyzed_links={"https://www.cnbc.com/a3"},
+            now=now,
+        )
+        self.assertEqual([i["source"] for i in res_analyzed], ["CNBC"])
+
+        # API invalid parameter rejection -> 422
+        s_bad_country, _ = call_asgi_get("/homepage", {"country": "ZZ"})
+        s_bad_sort, _ = call_asgi_get("/homepage", {"sort": "popularity_fake"})
+        s_bad_range, _ = call_asgi_get("/homepage", {"date_range": "decade"})
+        self.assertEqual((s_bad_country, s_bad_sort, s_bad_range), (422, 422, 422))
 
 
 if __name__ == "__main__":

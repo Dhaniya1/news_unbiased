@@ -34,6 +34,9 @@ class SearchResponse(BaseModel):
     cached: bool = False
     category: Optional[str] = None
     sort: Optional[str] = None
+    available_publishers: list[str] = Field(default_factory=list)
+    available_countries: list[str] = Field(default_factory=list)
+    filters_applied: Optional[dict] = None
 
 
 class CategoryItem(BaseModel):
@@ -45,6 +48,110 @@ class CategoryItem(BaseModel):
 class CategoriesResponse(BaseModel):
     default_category: str = "latest"
     categories: list[CategoryItem] = Field(default_factory=list)
+
+
+class ArticleTimelineRequest(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=1000)
+    link: str = Field(..., min_length=1, max_length=2048)
+    published: Optional[str] = Field(default=None, max_length=128)
+    content: Optional[str] = Field(default=None, max_length=50_000)
+    img_url: Optional[str] = Field(default=None, max_length=2048)
+    source: Optional[str] = Field(default=None, max_length=200)
+    generate_context: bool = False
+    force: bool = False
+
+
+class CoverageCountryItem(BaseModel):
+    country_code: str
+    country_name: str
+    publisher_count: int
+
+
+class CoveragePublisherItem(BaseModel):
+    name: str
+    parent_organization: str
+    country_code: str
+    country_name: str
+    is_indian: bool
+    article_count: int
+    ownership_known: bool = True
+
+
+class CoverageRelatedArticle(BaseModel):
+    title: str
+    link: str
+    source: str
+    parent_organization: str
+    country_code: str
+    country_name: str
+    is_indian: bool
+    published: Optional[str] = None
+    img_url: Optional[str] = None
+
+
+class ArticleCoverageResponse(BaseModel):
+    anchor_link: str
+    total_articles: int
+    related_article_count: int
+    distinct_publishers: int
+    distinct_parent_organizations: int
+    indian_publishers: int
+    international_publishers: int
+    unknown_country_publishers: int = 0
+    country_distribution: list[CoverageCountryItem] = Field(default_factory=list)
+    publishers: list[CoveragePublisherItem] = Field(default_factory=list)
+    related_articles: list[CoverageRelatedArticle] = Field(default_factory=list)
+    earliest_published: Optional[str] = None
+    latest_published: Optional[str] = None
+    limited_coverage: bool = False
+    notice: str = ""
+    last_updated: str
+
+
+class TimelineSupportArticle(BaseModel):
+    title: str
+    link: str
+    source: str
+    published: Optional[str] = None
+
+
+class TimelineEventItem(BaseModel):
+    event_id: str
+    timestamp: Optional[str] = None
+    headline: str
+    summary: str = ""
+    why_it_matters: str = ""
+    what_changed: str = ""
+    development_type: str = "new_development"
+    confirmation_status: str = "single_source"
+    publishers: list[str] = Field(default_factory=list)
+    supporting_articles: list[TimelineSupportArticle] = Field(default_factory=list)
+    is_latest: bool = False
+
+
+class TimelineContextInfo(BaseModel):
+    what_happened: str = ""
+    why_it_matters: str = ""
+    what_happened_previously: str = ""
+    what_changed_recently: str = ""
+    what_to_watch_next: str = ""
+    unresolved_questions: list[str] = Field(default_factory=list)
+
+
+class ArticleTimelineResponse(BaseModel):
+    article_id: Optional[int] = None
+    status: str = "completed"
+    timeline_version: int = 1
+    source_hash: Optional[str] = None
+    source_count: int = 0
+    model_name: Optional[str] = None
+    error_message: Optional[str] = None
+    has_ai_context: bool = False
+    insufficient_data: bool = False
+    notice: Optional[str] = None
+    events: list[TimelineEventItem] = Field(default_factory=list)
+    context: TimelineContextInfo = Field(default_factory=TimelineContextInfo)
+    cached: bool = False
 
 
 class ArticleAnalyzeRequest(BaseModel):

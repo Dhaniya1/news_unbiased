@@ -116,6 +116,37 @@ class ArticleFactCheck(Base):
     )
 
 
+class ArticleTimeline(Base):
+    __tablename__ = "article_timelines"
+
+    id = Column(Integer, primary_key=True, index=True)
+    article_id = Column(
+        Integer,
+        ForeignKey("articles.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+        index=True,
+    )
+    status = Column(String(32), nullable=False, default="pending")
+    timeline_version = Column(Integer, nullable=False, default=1)
+    source_hash = Column(String(64), nullable=True)
+    model_name = Column(String(64), nullable=True)
+    error_message = Column(Text, nullable=True)
+    events_json = Column(Text, nullable=False, default="[]")
+    context_json = Column(Text, nullable=False, default="{}")
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+    )
+
+
 class AudioBriefing(Base):
     __tablename__ = "audio_briefings"
     __table_args__ = (

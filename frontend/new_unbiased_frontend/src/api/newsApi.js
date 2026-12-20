@@ -49,11 +49,42 @@ async function requestJson(url, options) {
   return data;
 }
 
-export async function fetchHomepageFeed({ skip = 0, limit = 15, signal } = {}) {
+function appendFilterParams(params, filters) {
+  if (!filters || typeof filters !== 'object') {
+    return;
+  }
+  if (Array.isArray(filters.publishers) && filters.publishers.length > 0) {
+    params.set('publishers', filters.publishers.join(','));
+  }
+  if (filters.country) {
+    params.set('country', String(filters.country));
+  }
+  if (filters.dateRange) {
+    params.set('date_range', String(filters.dateRange));
+  }
+  if (filters.dateFrom) {
+    params.set('date_from', String(filters.dateFrom));
+  }
+  if (filters.dateTo) {
+    params.set('date_to', String(filters.dateTo));
+  }
+  if (filters.hasImage) {
+    params.set('has_image', 'true');
+  }
+  if (filters.hasAnalysis) {
+    params.set('has_analysis', 'true');
+  }
+  if (filters.sort && filters.sort !== 'newest') {
+    params.set('sort', String(filters.sort));
+  }
+}
+
+export async function fetchHomepageFeed({ skip = 0, limit = 15, filters = null, signal } = {}) {
   const params = new URLSearchParams({
     skip: String(skip),
     limit: String(limit),
   });
+  appendFilterParams(params, filters);
 
   return requestJson(`${API_BASE_URL}/homepage?${params.toString()}`, {
     method: 'GET',
@@ -61,12 +92,13 @@ export async function fetchHomepageFeed({ skip = 0, limit = 15, signal } = {}) {
   });
 }
 
-export async function searchArticles({ query, skip = 0, limit = 20, signal } = {}) {
+export async function searchArticles({ query, skip = 0, limit = 20, filters = null, signal } = {}) {
   const params = new URLSearchParams({
     query: String(query ?? ''),
     skip: String(skip),
     limit: String(limit),
   });
+  appendFilterParams(params, filters);
 
   return requestJson(`${API_BASE_URL}/search?${params.toString()}`, {
     method: 'GET',
@@ -86,13 +118,15 @@ export async function fetchCategoryArticles({
   skip = 0,
   limit = 15,
   sort = 'newest',
+  filters = null,
   signal,
 } = {}) {
   const params = new URLSearchParams({
     skip: String(skip),
     limit: String(limit),
-    sort: String(sort || 'newest'),
+    sort: String((filters && filters.sort) || sort || 'newest'),
   });
+  appendFilterParams(params, filters);
 
   return requestJson(
     `${API_BASE_URL}/categories/${encodeURIComponent(category)}/articles?${params.toString()}`,
@@ -410,4 +444,61 @@ export async function deleteGoogleApiKey({ token } = {}) {
     method: 'DELETE',
     headers: { Authorization: `Bearer ${token}` },
   });
+}
+
+export async function fetchArticleCoverage({ article, force = false, signal } = {}) {
+  return requestJson(`${API_BASE_URL}/articles/coverage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title: article.title || null,
+      link: article.link,
+      published: article.published || null,
+      content: article.content || null,
+      img_url: article.img_url || null,
+      source: article.source || null,
+      force: Boolean(force),
+    }),
+    signal,
+  });
+}
+
+export async function fetchOrGenerateTimeline({
+  article,
+  generateContext = false,
+  force = false,
+  token = null,
+  signal,
+} = {}) {
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+  return requestJson(`${API_BASE_URL}/articles/timeline`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      title: article.title || null,
+      link: article.link,
+      published: article.published || null,
+      content: article.content || null,
+      img_url: article.img_url || null,
+      source: article.source || null,
+      generate_context: Boolean(generateContext),
+      force: Boolean(force),
+    }),
+    signal,
+  });
+}
+
+export async function fetchTimelineById({ articleId, token = null, signal } = {}) {
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  return requestJson(
+    `${API_BASE_URL}/articles/${encodeURIComponent(articleId)}/timeline`,
+    {
+      method: 'GET',
+      headers,
+      signal,
+    }
+  );
 }
