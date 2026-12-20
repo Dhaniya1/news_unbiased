@@ -1,5 +1,6 @@
 import asyncio
 import html
+import ipaddress
 import json
 import logging
 import os
@@ -15,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import feedparser
 from ai_analyzer import (
@@ -66,6 +67,7 @@ from comparison_engine import (
     discover_related_articles,
     generate_cross_publisher_comparison,
     hydrate_compared_articles,
+    normalize_headline_for_dedup,
 )
 from dependencies import get_db
 from fact_check_engine import (
@@ -311,6 +313,9 @@ def _normalize_image_url(raw_url: Any) -> str | None:
         return None
     if cleaned.startswith("//"):
         cleaned = f"https:{cleaned}"
+    elif cleaned.startswith(("http://www.bing.com/th?", "http://bing.com/th?")):
+        # Upgrade Bing News RSS thumbnail URLs to HTTPS to prevent mixed-content blocking.
+        cleaned = "https://" + cleaned[len("http://") :]
     if is_valid_public_image_url(cleaned):
         return cleaned
     return None
@@ -360,6 +365,18 @@ def _extract_image_url(entry: Any, content: str) -> str | None:
     elif entry_image is not None:
         normalized = _normalize_image_url(
             _entry_get(entry_image, "href") or _entry_get(entry_image, "url")
+        )
+        if normalized:
+            return normalized
+
+    news_image = _entry_get(entry, "news_image")
+    if isinstance(news_image, str):
+        normalized = _normalize_image_url(news_image)
+        if normalized:
+            return normalized
+    elif news_image is not None:
+        normalized = _normalize_image_url(
+            _entry_get(news_image, "url") or _entry_get(news_image, "href")
         )
         if normalized:
             return normalized
@@ -442,7 +459,45 @@ def _build_published_order_by(db: Session) -> tuple[Any, ...]:
     return (Articles.published.desc().nulls_last(), Articles.id.desc())
 
 
+def _unwrap_search_article_link(raw_link: str) -> str:
+    """Extract the real publisher URL from Bing News RSS apiclick wrapper links."""
+    try:
+        parsed = urlparse(raw_link)
+    except ValueError:
+        return raw_link
+
+    host = (parsed.hostname or "").lower()
+    if host not in ("bing.com", "www.bing.com") or parsed.path != "/news/apiclick.aspx":
+        return raw_link
+
+    target = (parse_qs(parsed.query).get("url") or [None])[0]
+    if not isinstance(target, str):
+        return raw_link
+    target = target.strip()
+    try:
+        target_parsed = urlparse(target)
+    except ValueError:
+        return raw_link
+
+    target_host = (target_parsed.hostname or "").lower()
+    if target_parsed.scheme not in ("http", "https") or not target_host:
+        return raw_link
+    if target_host == "localhost" or target_host.endswith((".local", ".internal")):
+        return raw_link
+    try:
+        ip_obj = ipaddress.ip_address(target_host)
+        if not ip_obj.is_global:
+            return raw_link
+    except ValueError:
+        pass
+    return target
+
+
 def _extract_source_name(entry: Any, title: str, link: str) -> str | None:
+    news_source = _entry_get(entry, "news_source")
+    if isinstance(news_source, str) and news_source.strip():
+        return news_source.strip()
+
     src = _entry_get(entry, "source")
     if isinstance(src, dict):
         src_title = src.get("title")
@@ -492,6 +547,7 @@ def _prepare_rss_articles(
         link = raw_link.strip() if isinstance(raw_link, str) else None
         if not link:
             continue
+        link = _unwrap_search_article_link(link)
         canonical = canonicalize_article_url(link) or link
         if link in seen_keys or canonical in seen_keys:
             continue
@@ -1313,6 +1369,162 @@ def get_category_articles(
     }
 
 
+_SEARCH_STOPWORDS = frozenset(
+    {"the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "has", "have", "about", "into", "over"}
+)
+
+
+def _match_cached_direct_articles(query: str, max_results: int = 30) -> list[dict[str, Any]]:
+    """Find relevant articles already cached in memory across our direct publisher feeds."""
+    raw_tokens = re.findall(r"[a-z0-9]+", (query or "").lower())
+    meaningful = [t for t in raw_tokens if len(t) >= 2 and t not in _SEARCH_STOPWORDS]
+    if not meaningful:
+        meaningful = [t for t in raw_tokens if t]
+    if not meaningful:
+        return []
+
+    unique_tokens = list(dict.fromkeys(meaningful))[:6]
+    patterns = [re.compile(rf"\b{re.escape(tok)}\b", re.IGNORECASE) for tok in unique_tokens]
+    required_hits = len(patterns) if len(patterns) <= 3 else max(2, (len(patterns) * 2 + 2) // 3)
+
+    all_cached = _rss_feed_store.get_items_for_feeds([f.id for f in DIRECT_FEED_REGISTRY])
+    if not all_cached:
+        return []
+
+    scored: list[tuple[int, float, dict[str, Any]]] = []
+    seen_canonicals: set[str] = set()
+    for item in all_cached:
+        link = (item.get("link") or "").strip()
+        if not link:
+            continue
+        canonical = canonicalize_article_url(link) or link
+        if canonical in seen_canonicals:
+            continue
+        title_text = item.get("title") or ""
+        snippet_text = item.get("content") or ""
+        hits = 0
+        score = 0
+        for pat in patterns:
+            if pat.search(title_text):
+                hits += 1
+                score += 3
+            elif pat.search(snippet_text):
+                hits += 1
+                score += 1
+        if hits < required_hits:
+            continue
+        seen_canonicals.add(canonical)
+        scored.append((score, _published_sort_timestamp(item.get("published")), item))
+
+    scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    return [row[2] for row in scored[:max_results]]
+
+
+def _build_bing_news_rss_url(query: str) -> str:
+    return f"https://www.bing.com/news/search?q={quote(query)}&format=rss&setlang=en"
+
+
+def _fetch_keyword_search_items(query: str) -> tuple[list[dict[str, Any]], float, float, bool]:
+    """Fetch keyword search results using Bing News RSS + cached direct feeds (Google News fallback).
+
+    Returns (items, request_ms, parse_ms, succeeded).
+    """
+    bing_url = _build_bing_news_rss_url(query)
+    bing_items: list[dict[str, Any]] = []
+    req_ms = 0.0
+    parse_ms = 0.0
+
+    bing_feed, req_ms, parse_ms = _fetch_and_parse_rss(bing_url)
+    bing_entries = list(_entry_get(bing_feed, "entries", []) or [])
+    if bing_entries:
+        bing_items = _prepare_rss_articles(bing_entries)
+
+    direct_matches = _match_cached_direct_articles(query)
+
+    merged: list[dict[str, Any]] = []
+    seen_canonicals: set[str] = set()
+    seen_headlines: set[str] = set()
+    for item in [*direct_matches, *bing_items]:
+        link = (item.get("link") or "").strip()
+        if not link:
+            continue
+        canonical = canonicalize_article_url(link) or link
+        if canonical in seen_canonicals:
+            continue
+        norm_title = normalize_headline_for_dedup(item.get("title") or "")
+        if norm_title and norm_title in seen_headlines:
+            continue
+        seen_canonicals.add(canonical)
+        if norm_title:
+            seen_headlines.add(norm_title)
+        merged.append(item)
+
+    if merged:
+        merged.sort(
+            key=lambda item: _published_sort_timestamp(item.get("published")),
+            reverse=True,
+        )
+        return merged, req_ms, parse_ms, True
+
+    # Fallback to Google News RSS only when Bing News RSS and cached direct feeds return nothing.
+    gnews_url = f"https://news.google.com/rss/search?q={quote(query)}"
+    g_feed, g_req_ms, g_parse_ms = _fetch_and_parse_rss(gnews_url)
+    g_entries = list(_entry_get(g_feed, "entries", []) or [])
+    g_bozo = bool(_entry_get(g_feed, "bozo", False))
+    total_req_ms = max(req_ms, g_req_ms)
+    total_parse_ms = parse_ms + g_parse_ms
+    if g_bozo and not g_entries:
+        return [], total_req_ms, total_parse_ms, False
+    return _prepare_rss_articles(g_entries), total_req_ms, total_parse_ms, True
+
+
+def _refresh_keyword_search_sync(cache_key: str, query: str) -> tuple[bool, float, float]:
+    try:
+        items, req_ms, parse_ms, ok = _fetch_keyword_search_items(query)
+        if not ok:
+            _rss_feed_cache.mark_refresh_failed(cache_key, "Keyword search RSS failed")
+            return False, req_ms, parse_ms
+        _rss_feed_cache.set_items(cache_key, items)
+        missing_links = [
+            item["link"]
+            for item in items
+            if not item.get("img_url")
+            and isinstance(item.get("link"), str)
+            and not is_negatively_cached(item["link"])
+        ][:20]
+        if missing_links:
+            _rss_image_executor.submit(_enrich_rss_images, None, missing_links)
+        return True, req_ms, parse_ms
+    except Exception as exc:
+        logger.warning("Unexpected keyword search refresh failure for %r: %s", query, exc)
+        _rss_feed_cache.mark_refresh_failed(cache_key, str(exc))
+        return False, 0.0, 0.0
+
+
+def _search_news_swr(
+    cache_key: str,
+    query: str,
+    background_tasks: BackgroundTasks,
+) -> tuple[list[dict[str, Any]], bool, bool, float, float]:
+    """Return SWR keyword search results preferring real publisher URLs and native images."""
+    lookup = _rss_feed_cache.get(cache_key)
+    if lookup is not None and lookup.items:
+        if lookup.refresh_needed and _rss_feed_cache.try_start_refresh(cache_key):
+            background_tasks.add_task(_refresh_keyword_search_sync, cache_key, query)
+        return lookup.items, True, lookup.is_stale, 0.0, 0.0
+
+    with _get_cold_fetch_lock(cache_key):
+        again = _rss_feed_cache.get(cache_key)
+        if again is not None and again.items:
+            return again.items, True, again.is_stale, 0.0, 0.0
+
+        ok, req_ms, parse_ms = _refresh_keyword_search_sync(cache_key, query)
+        after = _rss_feed_cache.get(cache_key)
+        if after is not None and after.items:
+            return after.items, False, (not ok), req_ms, parse_ms
+        return [], False, (not ok), req_ms, parse_ms
+
+
 @app.get("/search", response_model=SearchResponse)
 def search(
     request: Request,
@@ -1335,10 +1547,18 @@ def search(
         )
 
     cache_key = f"query:{cleaned_query.lower()}"
-    rss_url = f"https://news.google.com/rss/search?q={quote(cleaned_query)}"
-    all_items, from_cache, is_stale, rss_request_ms, rss_parse_ms = _get_feed_items_swr(
-        cache_key, rss_url, background_tasks
-    )
+    if (
+        _USE_DIRECT_PUBLISHER_FEEDS
+        and getattr(feedparser.parse, "__module__", "") == "feedparser.api"
+    ):
+        all_items, from_cache, is_stale, rss_request_ms, rss_parse_ms = _search_news_swr(
+            cache_key, cleaned_query, background_tasks
+        )
+    else:
+        rss_url = f"https://news.google.com/rss/search?q={quote(cleaned_query)}"
+        all_items, from_cache, is_stale, rss_request_ms, rss_parse_ms = _get_feed_items_swr(
+            cache_key, rss_url, background_tasks
+        )
 
     if all_items or not is_stale:
         page_items = _overlay_cached_images(all_items[skip : skip + limit])

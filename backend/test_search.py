@@ -5237,6 +5237,128 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertGreaterEqual(peak, 2)
         _rss_feed_store.clear()
 
+    def test_keyword_search_unwraps_bing_links_upgrades_https_images_and_merges_direct_cache(self):
+        from main import (
+            _extract_image_url,
+            _extract_source_name,
+            _fetch_keyword_search_items,
+            _rss_feed_store,
+            _unwrap_search_article_link,
+        )
+
+        # 1. Unwraps Bing News apiclick wrapper and blocks unsafe SSRF destinations
+        wrapped = (
+            "http://www.bing.com/news/apiclick.aspx?ref=FexRss&url="
+            "https%3A%2F%2Fwww.thehindu.com%2Fsport%2Fcricket-123.ece"
+        )
+        self.assertEqual(
+            _unwrap_search_article_link(wrapped),
+            "https://www.thehindu.com/sport/cricket-123.ece",
+        )
+        self.assertEqual(
+            _unwrap_search_article_link(
+                "http://www.bing.com/news/apiclick.aspx?url=http%3A%2F%2F127.0.0.1%2Fadmin"
+            ),
+            "http://www.bing.com/news/apiclick.aspx?url=http%3A%2F%2F127.0.0.1%2Fadmin",
+        )
+        self.assertEqual(
+            _unwrap_search_article_link(
+                "http://www.bing.com/news/apiclick.aspx?url=http%3A%2F%2F169.254.169.254%2Flatest"
+            ),
+            "http://www.bing.com/news/apiclick.aspx?url=http%3A%2F%2F169.254.169.254%2Flatest",
+        )
+
+        # 2. Extracts news_image upgraded to HTTPS and news_source
+        entry = {
+            "title": "India wins test match",
+            "link": wrapped,
+            "news_image": "http://www.bing.com/th?id=ONUT.test123&pid=News",
+            "news_source": "The Hindu",
+        }
+        with patch("main.is_valid_public_image_url", return_value=True):
+            self.assertEqual(
+                _extract_image_url(entry, ""),
+                "https://www.bing.com/th?id=ONUT.test123&pid=News",
+            )
+        self.assertEqual(_extract_source_name(entry, entry["title"], wrapped), "The Hindu")
+
+        # 3. Merges Bing News RSS + matching cached direct feed entries, dedupes, avoids GNews fallback
+        _rss_feed_store.clear()
+        _rss_feed_store.record_success(
+            "ht_cricket",
+            "https://www.hindustantimes.com/feeds/rss/cricket/rssfeed.xml",
+            [
+                {
+                    "id": None,
+                    "title": "India cricket squad announced for tour",
+                    "link": "https://www.hindustantimes.com/cricket/squad-1",
+                    "published": "2026-12-20T14:00:00Z",
+                    "content": "Selectors named the 15-member squad.",
+                    "img_url": "https://images.hindustantimes.com/squad-1.jpg",
+                    "source": "Hindustan Times",
+                },
+                {
+                    "id": None,
+                    "title": "Unrelated politics debate",
+                    "link": "https://www.hindustantimes.com/politics/debate-1",
+                    "published": "2026-12-20T15:00:00Z",
+                    "content": "Parliament session summary.",
+                    "img_url": "https://images.hindustantimes.com/debate-1.jpg",
+                    "source": "Hindustan Times",
+                },
+            ],
+            refresh_interval=600.0,
+        )
+
+        called_urls = []
+
+        def fake_fetch_rss(url):
+            called_urls.append(url)
+            if "bing.com/news/search" in url:
+                return (
+                    SimpleNamespace(
+                        entries=[
+                            {
+                                "title": "Cricket final highlights",
+                                "link": "http://www.bing.com/news/apiclick.aspx?url=https%3A%2F%2Fwww.espn.com%2Fcricket%2Ffinal-1",
+                                "published": "2026-12-20T15:00:00Z",
+                                "summary": "Thrilling finish in Mumbai.",
+                                "news_image": "http://www.bing.com/th?id=ONUT.final1&pid=News",
+                                "news_source": "ESPN",
+                            },
+                            {
+                                # Duplicate of cached direct feed URL should dedupe
+                                "title": "India cricket squad announced for tour (dup)",
+                                "link": "http://www.bing.com/news/apiclick.aspx?url=https%3A%2F%2Fwww.hindustantimes.com%2Fcricket%2Fsquad-1%3Futm_source%3Dbing",
+                                "published": "2026-12-20T13:00:00Z",
+                                "summary": "Dup.",
+                                "news_image": "http://www.bing.com/th?id=ONUT.dup&pid=News",
+                                "news_source": "Hindustan Times",
+                            },
+                        ],
+                        bozo=0,
+                    ),
+                    15.0,
+                    2.0,
+                )
+            return SimpleNamespace(entries=[], bozo=0), 10.0, 1.0
+
+        with patch("main._fetch_and_parse_rss", side_effect=fake_fetch_rss), patch(
+            "main.is_valid_public_image_url", return_value=True
+        ):
+            items, _req_ms, _parse_ms, ok = _fetch_keyword_search_items("cricket")
+
+        self.assertTrue(ok)
+        self.assertEqual(len(items), 2)
+        self.assertTrue(any("bing.com/news/search" in u for u in called_urls))
+        self.assertFalse(any("news.google.com/rss/search" in u for u in called_urls))
+        self.assertEqual(items[0]["link"], "https://www.espn.com/cricket/final-1")
+        self.assertEqual(items[0]["img_url"], "https://www.bing.com/th?id=ONUT.final1&pid=News")
+        self.assertEqual(items[0]["source"], "ESPN")
+        self.assertEqual(items[1]["link"], "https://www.hindustantimes.com/cricket/squad-1")
+        self.assertEqual(items[1]["img_url"], "https://images.hindustantimes.com/squad-1.jpg")
+        _rss_feed_store.clear()
+
 
 if __name__ == "__main__":
     unittest.main()
