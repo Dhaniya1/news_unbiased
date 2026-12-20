@@ -22,9 +22,9 @@ from rss_cache import canonicalize_article_url
 
 logger = logging.getLogger(__name__)
 
-_REQUEST_TIMEOUT_SECONDS = 4.0
-_GNEWS_RESOLVE_TIMEOUT_SECONDS = 4.0
-_BATCH_TIMEOUT_SECONDS = 14.0
+_REQUEST_TIMEOUT_SECONDS = 6.0
+_GNEWS_RESOLVE_TIMEOUT_SECONDS = 6.0
+_BATCH_TIMEOUT_SECONDS = 20.0
 _MAX_HTML_BYTES = 262_144
 _MAX_GNEWS_HTML_BYTES = 1_048_576
 _MAX_REDIRECTS = 5
@@ -396,8 +396,8 @@ def safe_decompress_bytes(
         return raw_bytes[:max_bytes]
 
 
-def _resolve_pinned_public_ip(hostname: str | None, port: int) -> str:
-    """Resolve hostname once, verify all returned IPs are public, and return one pinned IP."""
+def _resolve_pinned_public_ips(hostname: str | None, port: int) -> list[str]:
+    """Resolve hostname once, verify all returned IPs are public, and return IPv4-first candidates."""
     cleaned_host = (hostname or "").strip().strip("[]")
     if not cleaned_host or _is_disallowed_hostname(cleaned_host):
         raise urllib.error.URLError(f"Blocked unsafe hostname: {hostname!r}")
@@ -408,7 +408,7 @@ def _resolve_pinned_public_ip(hostname: str | None, port: int) -> str:
         ip_obj = ipaddress.ip_address(cleaned_host)
         if not _is_public_ip(ip_obj):
             raise urllib.error.URLError(f"Blocked non-public IP: {ip_obj}")
-        return str(ip_obj)
+        return [str(ip_obj)]
     except ValueError:
         pass
 
@@ -422,7 +422,8 @@ def _resolve_pinned_public_ip(hostname: str | None, port: int) -> str:
     if not addr_info:
         raise urllib.error.URLError(f"DNS returned no addresses for {cleaned_host!r}")
 
-    validated_ips: list[str] = []
+    ipv4_ips: list[str] = []
+    ipv6_ips: list[str] = []
     for entry in addr_info:
         sockaddr = entry[4]
         if not sockaddr:
@@ -438,18 +439,47 @@ def _resolve_pinned_public_ip(hostname: str | None, port: int) -> str:
             raise urllib.error.URLError(
                 f"Blocked non-public resolved IP {resolved_ip} for {cleaned_host!r}"
             )
-        validated_ips.append(str(resolved_ip))
+        ip_str = str(resolved_ip)
+        if isinstance(resolved_ip, ipaddress.IPv4Address):
+            if ip_str not in ipv4_ips:
+                ipv4_ips.append(ip_str)
+        else:
+            if ip_str not in ipv6_ips:
+                ipv6_ips.append(ip_str)
 
-    return validated_ips[0]
+    # Prefer IPv4 first so hosts without IPv6 egress (e.g. free PaaS containers) connect cleanly.
+    return [*ipv4_ips, *ipv6_ips]
+
+
+def _resolve_pinned_public_ip(hostname: str | None, port: int) -> str:
+    """Resolve hostname once, verify all returned IPs are public, and return one pinned IP."""
+    return _resolve_pinned_public_ips(hostname, port)[0]
+
+
+def _connect_to_pinned_ips(
+    hostname: str | None,
+    port: int,
+    timeout: Any,
+    source_address: Any,
+) -> socket.socket:
+    pinned_ips = _resolve_pinned_public_ips(hostname, port)
+    last_err: OSError | None = None
+    for pinned_ip in pinned_ips:
+        try:
+            return socket.create_connection((pinned_ip, port), timeout, source_address)
+        except OSError as exc:
+            last_err = exc
+    if last_err is not None:
+        raise last_err
+    raise urllib.error.URLError(f"No reachable public IP for {hostname!r}")
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
-    """HTTPConnection pinned to the validated public IP from a single DNS lookup."""
+    """HTTPConnection pinned to validated public IPs from a single DNS lookup."""
 
     def connect(self) -> None:
         port = self.port or 80
-        pinned_ip = _resolve_pinned_public_ip(self.host, port)
-        sock = socket.create_connection((pinned_ip, port), self.timeout, self.source_address)
+        sock = _connect_to_pinned_ips(self.host, port, self.timeout, self.source_address)
         if getattr(self, "_tunnel_host", None):
             self.sock = sock
             self._tunnel()
@@ -458,12 +488,11 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPSConnection pinned to the validated public IP with original-host SNI verification."""
+    """HTTPSConnection pinned to validated public IPs with original-host SNI verification."""
 
     def connect(self) -> None:
         port = self.port or 443
-        pinned_ip = _resolve_pinned_public_ip(self.host, port)
-        sock = socket.create_connection((pinned_ip, port), self.timeout, self.source_address)
+        sock = _connect_to_pinned_ips(self.host, port, self.timeout, self.source_address)
         if getattr(self, "_tunnel_host", None):
             self.sock = sock
             self._tunnel()

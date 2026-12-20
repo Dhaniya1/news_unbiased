@@ -4494,6 +4494,36 @@ class SecurityHardeningTests(unittest.TestCase):
 
         self.assertEqual(created_sockets, [("93.184.216.34", 80)])
 
+        # IPv6 listed before IPv4 prefers IPv4 first and falls back across validated public IPs
+        attempts = []
+
+        def fake_fallback_connection(addr, timeout=None, source_address=None):
+            attempts.append(addr)
+            if addr[0] == "93.184.216.34":
+                raise OSError(101, "Network is unreachable")
+            return DummySocket()
+
+        with patch(
+            "image_extractor.socket.getaddrinfo",
+            return_value=[
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:2800:220:1:248:1893:25c8:1946", 443, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            ],
+        ), patch(
+            "image_extractor.socket.create_connection",
+            side_effect=fake_fallback_connection,
+        ):
+            conn2 = _PinnedHTTPConnection("cdn.example.com", 443)
+            conn2.connect()
+
+        self.assertEqual(
+            attempts,
+            [
+                ("93.184.216.34", 443),
+                ("2606:2800:220:1:248:1893:25c8:1946", 443),
+            ],
+        )
+
     def test_rss_fetch_blocks_unsafe_schemes_and_private_targets(self):
         with patch(
             "image_extractor.build_safe_opener",
@@ -4618,6 +4648,10 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertEqual(s_an, 403)
 
     def test_security_headers_csp_hsts_rate_limits_and_payload_caps(self):
+        s_health, b_health = call_asgi_get("/health")
+        self.assertEqual(s_health, 200)
+        self.assertEqual(b_health, {"status": "ok"})
+
         status_code, _, headers = call_asgi_request_full("GET", "/auth/config")
         self.assertEqual(status_code, 200)
         self.assertEqual(headers.get("x-content-type-options"), "nosniff")

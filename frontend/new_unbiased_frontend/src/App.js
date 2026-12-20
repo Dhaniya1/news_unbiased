@@ -22,7 +22,7 @@ import {
   searchArticles,
   signupUser,
 } from './api/newsApi';
-import { requestGoogleAccessToken } from './auth/googleAuth';
+import { loadGoogleIdentityScript, requestGoogleAccessToken } from './auth/googleAuth';
 import {
   ALLOWED_PLAYBACK_RATES,
   createTtsBriefingPlayer,
@@ -52,7 +52,7 @@ const DEFAULT_CATEGORIES = [
   { id: 'education', name: 'Education' },
   { id: 'lifestyle', name: 'Lifestyle' },
 ];
-const IMAGE_POLL_DELAYS_MS = [2000, 4500, 7500, 11500, 16000];
+const IMAGE_POLL_DELAYS_MS = [2000, 4500, 7500, 11500, 16000, 22000];
 const ANALYSIS_POLL_INTERVAL_MS = 1000;
 const MAX_ANALYSIS_POLL_ATTEMPTS = 35;
 
@@ -1965,6 +1965,8 @@ function App() {
 
   useEffect(() => {
     if (googleClientId) {
+      // Preload GSI so clicking "Continue with Google" opens the popup synchronously inside the gesture.
+      loadGoogleIdentityScript().catch(() => {});
       return undefined;
     }
     const controller = new AbortController();

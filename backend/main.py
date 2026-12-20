@@ -1,8 +1,4 @@
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 import html
 import json
 import logging
@@ -10,11 +6,17 @@ import os
 import re
 import threading
 import time
-from typing import Any, Callable, Optional
-from urllib.parse import quote, urlparse
 import urllib.error
 import urllib.request
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from typing import Any
+from urllib.parse import quote, urlparse
 
+import feedparser
 from ai_analyzer import (
     ANALYSIS_VERSION,
     analyze_article_with_gemini,
@@ -30,27 +32,6 @@ from audio_briefing_engine import (
     select_briefing_articles,
     validate_duration_type,
 )
-from comparison_engine import (
-    COMPARISON_VERSION,
-    compute_compared_urls_hash,
-    discover_related_articles,
-    generate_cross_publisher_comparison,
-    hydrate_compared_articles,
-)
-from categories import (
-    DEFAULT_CATEGORY_ID,
-    build_category_rss_url,
-    filter_category_articles,
-    get_category_config,
-    list_categories,
-    score_category_article,
-)
-from fact_check_engine import (
-    FACT_CHECK_VERSION,
-    discover_evidence_for_claims,
-    extract_verifiable_claims,
-    verify_claims_against_evidence,
-)
 from auth import (
     _OAUTH_NO_PASSWORD_MARKER,
     check_rate_limit,
@@ -65,9 +46,37 @@ from auth import (
     verify_google_auth_tokens,
     verify_password,
 )
-import feedparser
+from categories import (
+    DEFAULT_CATEGORY_ID,
+    build_category_rss_url,
+    filter_category_articles,
+    get_category_config,
+    list_categories,
+    score_category_article,
+)
+from comparison_engine import (
+    COMPARISON_VERSION,
+    compute_compared_urls_hash,
+    discover_related_articles,
+    generate_cross_publisher_comparison,
+    hydrate_compared_articles,
+)
 from dependencies import get_db
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, status
+from fact_check_engine import (
+    FACT_CHECK_VERSION,
+    discover_evidence_for_claims,
+    extract_verifiable_claims,
+    verify_claims_against_evidence,
+)
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from image_extractor import (
@@ -180,9 +189,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=_configured_cors_origins,
     allow_origin_regex=(
-        None
-        if _configured_cors_origins
-        else r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+        None if _configured_cors_origins else r"https://news-unbiased.vercel.app/"
     ),
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
@@ -203,9 +210,15 @@ async def add_security_headers(request: Request, call_next):
         "Content-Security-Policy",
         "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
     )
-    trust_proxy = os.getenv("TRUST_PROXY_HEADERS", "").strip().lower() in ("1", "true", "yes")
+    trust_proxy = os.getenv("TRUST_PROXY_HEADERS", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
     force_hsts = os.getenv("FORCE_HSTS", "").strip().lower() in ("1", "true", "yes")
-    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    forwarded_proto = (
+        request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    )
     is_https = (
         request.url.scheme == "https"
         or force_hsts
@@ -226,6 +239,7 @@ async def add_security_headers(request: Request, call_next):
     ):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
+
 
 _ISO_DATE_PATTERN = (
     r"^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$"
@@ -332,7 +346,7 @@ def _normalize_published_date(entry: Any) -> str | None:
     published_parsed = _entry_get(entry, "published_parsed")
     if published_parsed:
         try:
-            dt = datetime(*published_parsed[:6], tzinfo=timezone.utc)
+            dt = datetime(*published_parsed[:6], tzinfo=UTC)
             return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         except (TypeError, ValueError):
             pass
@@ -340,9 +354,9 @@ def _normalize_published_date(entry: Any) -> str | None:
     raw_published = _entry_get(entry, "published")
     if isinstance(raw_published, datetime):
         dt = (
-            raw_published.replace(tzinfo=timezone.utc)
+            raw_published.replace(tzinfo=UTC)
             if raw_published.tzinfo is None
-            else raw_published.astimezone(timezone.utc)
+            else raw_published.astimezone(UTC)
         )
         return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -357,9 +371,9 @@ def _normalize_published_date(entry: Any) -> str | None:
         try:
             dt = parser(cleaned)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=UTC)
             else:
-                dt = dt.astimezone(timezone.utc)
+                dt = dt.astimezone(UTC)
             return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         except (TypeError, ValueError):
             continue
@@ -404,8 +418,7 @@ def _extract_source_name(entry: Any, title: str, link: str) -> str | None:
 
     try:
         host = (urlparse(link).hostname or "").lower()
-        if host.startswith("www."):
-            host = host[4:]
+        host = host.removeprefix("www.")
         if host and host != "news.google.com":
             return host
     except ValueError:
@@ -419,7 +432,7 @@ def _published_sort_timestamp(published: str | None) -> float:
     try:
         dt = datetime.fromisoformat(published.replace("Z", "+00:00"))
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt.timestamp()
     except ValueError:
         return float("-inf")
@@ -445,7 +458,9 @@ def _prepare_rss_articles(entries: list[Any]) -> list[dict[str, Any]]:
         content = _entry_get(entry, "summary") or _entry_get(entry, "description") or ""
         published = _normalize_published_date(entry)
         rss_img_url = _extract_image_url(entry, content)
-        cached_img = None if rss_img_url else _rss_image_cache.get_many([link]).get(link)
+        cached_img = (
+            None if rss_img_url else _rss_image_cache.get_many([link]).get(link)
+        )
 
         item = {
             "id": None,
@@ -478,14 +493,18 @@ def _refresh_rss_feed_sync(
         if bozo and not entries:
             exc = _entry_get(feed, "bozo_exception")
             logger.warning("RSS feed fetch/parse failed for key=%r: %s", cache_key, exc)
-            _rss_feed_cache.mark_refresh_failed(cache_key, str(exc or "RSS fetch failed"))
+            _rss_feed_cache.mark_refresh_failed(
+                cache_key, str(exc or "RSS fetch failed")
+            )
             return False, request_ms, parse_ms
 
         items = _prepare_rss_articles(entries)
         if filter_fn is not None:
             items = filter_fn(items)
         if not items and bozo:
-            _rss_feed_cache.mark_refresh_failed(cache_key, "RSS returned empty bozo feed")
+            _rss_feed_cache.mark_refresh_failed(
+                cache_key, "RSS returned empty bozo feed"
+            )
             return False, request_ms, parse_ms
 
         _rss_feed_cache.set_items(cache_key, items)
@@ -540,9 +559,7 @@ def _get_feed_items_swr(
         return [], False, (not ok), request_ms, parse_ms
 
 
-def _enrich_rss_images(
-    session_factory: sessionmaker | None, links: list[str]
-) -> None:
+def _enrich_rss_images(session_factory: sessionmaker | None, links: list[str]) -> None:
     """Background Open Graph enrichment with canonical dedup and incremental cache updates."""
     if not links:
         return
@@ -595,14 +612,18 @@ def _enrich_rss_images(
     try:
         for link, img_url in extracted.items():
             canonical = canonicalize_article_url(link)
-            lookup_links = [link] if not canonical or canonical == link else [link, canonical]
+            lookup_links = (
+                [link] if not canonical or canonical == link else [link, canonical]
+            )
             db.query(Articles).filter(
                 Articles.link.in_(lookup_links), Articles.img_url.is_(None)
             ).update({"img_url": img_url}, synchronize_session=False)
         db.commit()
     except SQLAlchemyError:
         db.rollback()
-        logger.debug("Skipped DB img_url sync during background RSS enrichment", exc_info=True)
+        logger.debug(
+            "Skipped DB img_url sync during background RSS enrichment", exc_info=True
+        )
     finally:
         db.close()
 
@@ -637,7 +658,11 @@ def _fetch_and_parse_rss(rss_url: str) -> tuple[Any, float, float]:
     if not is_safe_fetch_url(rss_url):
         err = ValueError(f"Blocked unsafe RSS URL: {rss_url}")
         logger.warning("RSS HTTP request blocked for unsafe URL=%r", rss_url)
-        return feedparser.FeedParserDict(entries=[], bozo=1, bozo_exception=err), 0.0, 0.0
+        return (
+            feedparser.FeedParserDict(entries=[], bozo=1, bozo_exception=err),
+            0.0,
+            0.0,
+        )
 
     t_req0 = time.perf_counter()
     req = urllib.request.Request(rss_url, headers={"User-Agent": "Mozilla/5.0"})
@@ -647,7 +672,9 @@ def _fetch_and_parse_rss(rss_url: str) -> tuple[Any, float, float]:
                 raw_bytes = resp.read(_MAX_RSS_BYTES)
                 rss_bytes = safe_decompress_bytes(
                     raw_bytes,
-                    resp.headers.get("Content-Encoding") if getattr(resp, "headers", None) else None,
+                    resp.headers.get("Content-Encoding")
+                    if getattr(resp, "headers", None)
+                    else None,
                     _MAX_RSS_BYTES,
                 )
         else:
@@ -655,18 +682,26 @@ def _fetch_and_parse_rss(rss_url: str) -> tuple[Any, float, float]:
             with opener.open(req, timeout=10.0) as resp:
                 final_url = resp.geturl() or rss_url
                 if not is_safe_fetch_url(final_url):
-                    raise urllib.error.URLError(f"Blocked unsafe RSS redirect target: {final_url}")
+                    raise urllib.error.URLError(
+                        f"Blocked unsafe RSS redirect target: {final_url}"
+                    )
                 raw_bytes = resp.read(_MAX_RSS_BYTES)
                 rss_bytes = safe_decompress_bytes(
                     raw_bytes,
-                    resp.headers.get("Content-Encoding") if getattr(resp, "headers", None) else None,
+                    resp.headers.get("Content-Encoding")
+                    if getattr(resp, "headers", None)
+                    else None,
                     _MAX_RSS_BYTES,
                 )
         request_ms = (time.perf_counter() - t_req0) * 1000.0
     except Exception as exc:
         request_ms = (time.perf_counter() - t_req0) * 1000.0
         logger.warning("RSS HTTP request failed after %.1f ms: %s", request_ms, exc)
-        return feedparser.FeedParserDict(entries=[], bozo=1, bozo_exception=exc), request_ms, 0.0
+        return (
+            feedparser.FeedParserDict(entries=[], bozo=1, bozo_exception=exc),
+            request_ms,
+            0.0,
+        )
 
     t_parse0 = time.perf_counter()
     feed = feedparser.parse(rss_bytes)
@@ -704,6 +739,11 @@ def _schedule_rss_image_enrichment(
         background_tasks.add_task(_enrich_rss_images, session_factory, backfill_links)
 
 
+@app.get("/health")
+def health_check():
+    return {"status": "ok"}
+
+
 @app.get("/homepage", response_model=SearchResponse)
 def homepage(
     request: Request,
@@ -735,7 +775,9 @@ def homepage(
 
 @app.get("/categories", response_model=CategoriesResponse)
 def get_categories_list(request: Request):
-    check_rate_limit("categories", get_client_ip(request), limit=60, window_seconds=60.0)
+    check_rate_limit(
+        "categories", get_client_ip(request), limit=60, window_seconds=60.0
+    )
     return {
         "default_category": DEFAULT_CATEGORY_ID,
         "categories": list_categories(),
@@ -754,7 +796,9 @@ def get_category_articles(
     sort: str = Query("newest", description="Sort order: newest or relevance"),
     db: Session = Depends(get_db),
 ):
-    check_rate_limit("categories", get_client_ip(request), limit=60, window_seconds=60.0)
+    check_rate_limit(
+        "categories", get_client_ip(request), limit=60, window_seconds=60.0
+    )
     category_cfg = get_category_config(category)
     if category_cfg is None:
         raise HTTPException(
@@ -809,7 +853,9 @@ def get_category_articles(
 def search(
     request: Request,
     background_tasks: BackgroundTasks,
-    query: str = Query(..., min_length=1, max_length=200, description="Search query string"),
+    query: str = Query(
+        ..., min_length=1, max_length=200, description="Search query string"
+    ),
     skip: int = Query(0, ge=0, description="Number of articles to skip"),
     limit: int = Query(
         20, ge=1, le=100, description="Maximum number of articles to return"
@@ -888,7 +934,10 @@ def search(
             total_articles = 0
     except SQLAlchemyError as exc:
         db.rollback()
-        logger.exception("Database fallback error while querying articles for query=%r", cleaned_query)
+        logger.exception(
+            "Database fallback error while querying articles for query=%r",
+            cleaned_query,
+        )
         raise HTTPException(
             status_code=500, detail="Database error while retrieving articles."
         ) from exc
@@ -908,11 +957,17 @@ def search(
 @app.get("/articles/images", response_model=ArticleImagesResponse)
 def get_article_images(
     request: Request,
-    ids: Optional[str] = Query(default=None, max_length=2000, description="Comma-separated article IDs"),
-    links: Optional[list[str]] = Query(default=None, description="Article URLs to check for enriched images"),
+    ids: str | None = Query(
+        default=None, max_length=2000, description="Comma-separated article IDs"
+    ),
+    links: list[str] | None = Query(
+        default=None, description="Article URLs to check for enriched images"
+    ),
     db: Session = Depends(get_db),
 ):
-    check_rate_limit("article_images", get_client_ip(request), limit=120, window_seconds=60.0)
+    check_rate_limit(
+        "article_images", get_client_ip(request), limit=120, window_seconds=60.0
+    )
     images_by_id: dict[str, str] = {}
     images_by_link: dict[str, str] = {}
     pending_links: list[str] = []
@@ -954,7 +1009,9 @@ def get_article_images(
                 status_code=500, detail="Database error while loading article images."
             ) from exc
         images_by_id = {
-            str(row.id): row.img_url for row in rows if row.id is not None and row.img_url
+            str(row.id): row.img_url
+            for row in rows
+            if row.id is not None and row.img_url
         }
 
     if links:
@@ -1048,14 +1105,20 @@ def _serialize_analysis(record: ArticleAnalysis, cached: bool) -> dict[str, Any]
 
 
 _EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-_ENV_KEY_PREFIX_RE = re.compile(r"^(?:GEMINI_API_KEY|GOOGLE_API_KEY)\s*=\s*", re.IGNORECASE)
+_ENV_KEY_PREFIX_RE = re.compile(
+    r"^(?:GEMINI_API_KEY|GOOGLE_API_KEY)\s*=\s*", re.IGNORECASE
+)
 
 
-def _clean_google_api_key(raw_key: Optional[str]) -> str:
+def _clean_google_api_key(raw_key: str | None) -> str:
     """Normalize a pasted Google API key and reject whitespace/control characters."""
     cleaned = (raw_key or "").strip()
     cleaned = _ENV_KEY_PREFIX_RE.sub("", cleaned).strip()
-    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'", "`"):
+    if (
+        len(cleaned) >= 2
+        and cleaned[0] == cleaned[-1]
+        and cleaned[0] in ('"', "'", "`")
+    ):
         cleaned = cleaned[1:-1].strip()
     if not cleaned or len(cleaned) < 10 or len(cleaned) > 256:
         raise HTTPException(
@@ -1081,12 +1144,16 @@ def _serialize_user(user: User) -> dict[str, Any]:
     }
 
 
-@app.post("/auth/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
+@app.post(
+    "/auth/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED
+)
 def signup(payload: SignupRequest, request: Request, db: Session = Depends(get_db)):
     check_rate_limit("signup", get_client_ip(request), limit=5, window_seconds=60.0)
     email = payload.email.strip().lower()
     if not _EMAIL_PATTERN.match(email):
-        raise HTTPException(status_code=422, detail="Please enter a valid email address.")
+        raise HTTPException(
+            status_code=422, detail="Please enter a valid email address."
+        )
 
     display_name = payload.name.strip() or email.split("@", 1)[0]
     password = payload.password
@@ -1139,7 +1206,9 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     check_rate_limit("login_ip", client_ip, limit=10, window_seconds=60.0)
     email = payload.email.strip().lower()
     if not _EMAIL_PATTERN.match(email):
-        raise HTTPException(status_code=422, detail="Please enter a valid email address.")
+        raise HTTPException(
+            status_code=422, detail="Please enter a valid email address."
+        )
     check_rate_limit("login_email", email, limit=8, window_seconds=60.0)
 
     try:
@@ -1181,7 +1250,9 @@ def google_auth(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    check_rate_limit("google_auth", get_client_ip(request), limit=15, window_seconds=60.0)
+    check_rate_limit(
+        "google_auth", get_client_ip(request), limit=15, window_seconds=60.0
+    )
 
     try:
         google_profile = verify_google_auth_tokens(
@@ -1195,7 +1266,9 @@ def google_auth(
 
     email = google_profile["email"]
     if not _EMAIL_PATTERN.match(email):
-        raise HTTPException(status_code=422, detail="Google account returned an invalid email.")
+        raise HTTPException(
+            status_code=422, detail="Google account returned an invalid email."
+        )
     display_name = google_profile["name"] or email.split("@", 1)[0]
 
     try:
@@ -1256,7 +1329,9 @@ def update_api_key(
         db.refresh(current_user)
     except SQLAlchemyError as exc:
         db.rollback()
-        logger.exception("Database error saving Google API key for user id=%s", current_user.id)
+        logger.exception(
+            "Database error saving Google API key for user id=%s", current_user.id
+        )
         raise HTTPException(
             status_code=500, detail="Database error while saving API key."
         ) from exc
@@ -1276,7 +1351,9 @@ def remove_api_key(
         db.refresh(current_user)
     except SQLAlchemyError as exc:
         db.rollback()
-        logger.exception("Database error removing Google API key for user id=%s", current_user.id)
+        logger.exception(
+            "Database error removing Google API key for user id=%s", current_user.id
+        )
         raise HTTPException(
             status_code=500, detail="Database error while removing API key."
         ) from exc
@@ -1324,7 +1401,8 @@ def _get_or_create_article_on_demand(
     raw_link = payload.link.strip()
     if not is_valid_public_image_url(raw_link):
         raise HTTPException(
-            status_code=422, detail="Please provide a valid public HTTP/HTTPS article link."
+            status_code=422,
+            detail="Please provide a valid public HTTP/HTTPS article link.",
         )
 
     canonical_link = canonicalize_article_url(raw_link) or raw_link
@@ -1336,9 +1414,7 @@ def _get_or_create_article_on_demand(
         else None
     )
 
-    existing = (
-        db.query(Articles).filter(Articles.link.in_(lookup_links)).first()
-    )
+    existing = db.query(Articles).filter(Articles.link.in_(lookup_links)).first()
     if existing is not None:
         updated = False
         if safe_img and not existing.img_url:
@@ -1367,9 +1443,7 @@ def _get_or_create_article_on_demand(
         return article
     except IntegrityError:
         db.rollback()
-        concurrent = (
-            db.query(Articles).filter(Articles.link.in_(lookup_links)).first()
-        )
+        concurrent = db.query(Articles).filter(Articles.link.in_(lookup_links)).first()
         if concurrent is not None:
             return concurrent
         raise HTTPException(
@@ -1393,7 +1467,9 @@ def _run_article_analysis_job(
         article_content = article.content
     except SQLAlchemyError:
         db.rollback()
-        logger.exception("Failed loading article id=%s for background analysis", article_id)
+        logger.exception(
+            "Failed loading article id=%s for background analysis", article_id
+        )
         return
     finally:
         db.close()
@@ -1427,13 +1503,17 @@ def _run_article_analysis_job(
 
         indicators_json = json.dumps(result["key_indicators"])
         model_name = get_active_gemini_model()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
 
         db = session_factory()
         try:
             if analysis_source == "full_article" and article_text:
-                db_article = db.query(Articles).filter(Articles.id == article_id).first()
-                if db_article is not None and len(article_text) > len(db_article.content or ""):
+                db_article = (
+                    db.query(Articles).filter(Articles.id == article_id).first()
+                )
+                if db_article is not None and len(article_text) > len(
+                    db_article.content or ""
+                ):
                     db_article.content = article_text
 
             record = (
@@ -1460,7 +1540,9 @@ def _run_article_analysis_job(
             db.commit()
         except SQLAlchemyError:
             db.rollback()
-            logger.exception("Database error saving completed analysis for id=%s", article_id)
+            logger.exception(
+                "Database error saving completed analysis for id=%s", article_id
+            )
         finally:
             db.close()
     except Exception as exc:
@@ -1480,7 +1562,7 @@ def _run_article_analysis_job(
             if record is not None:
                 record.status = "failed"
                 record.error_message = safe_msg[:500]
-                record.updated_at = datetime.now(timezone.utc)
+                record.updated_at = datetime.now(UTC)
                 db.commit()
         except SQLAlchemyError:
             db.rollback()
@@ -1500,8 +1582,8 @@ def _is_pending_fresh(record: ArticleAnalysis | None) -> bool:
     if updated is None:
         return False
     if updated.tzinfo is None:
-        updated = updated.replace(tzinfo=timezone.utc)
-    age_seconds = (datetime.now(timezone.utc) - updated).total_seconds()
+        updated = updated.replace(tzinfo=UTC)
+    age_seconds = (datetime.now(UTC) - updated).total_seconds()
     return age_seconds < _PENDING_STALE_SECONDS
 
 
@@ -1538,7 +1620,7 @@ def _start_or_reuse_analysis(
 
     user_api_key = _require_user_api_key(current_user)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     model_name = get_active_gemini_model()
 
     with _analysis_jobs_lock:
@@ -1595,7 +1677,9 @@ def _start_or_reuse_analysis(
             )
         except SQLAlchemyError as exc:
             db.rollback()
-            logger.exception("Database error initiating analysis for article id=%s", article.id)
+            logger.exception(
+                "Database error initiating analysis for article id=%s", article.id
+            )
             raise HTTPException(
                 status_code=500, detail="Database error initiating analysis."
             ) from exc
@@ -1740,7 +1824,9 @@ def _serialize_comparison(record: ArticleComparison, cached: bool) -> dict[str, 
         comparison_data = {}
 
     raw_hf = comparison_data.get("headline_framing")
-    headline_framing = raw_hf if isinstance(raw_hf, dict) else {"summary": "", "comparisons": []}
+    headline_framing = (
+        raw_hf if isinstance(raw_hf, dict) else {"summary": "", "comparisons": []}
+    )
 
     return {
         "article_id": record.article_id,
@@ -1774,8 +1860,8 @@ def _is_comparison_pending_fresh(record: ArticleComparison | None) -> bool:
     if updated is None:
         return False
     if updated.tzinfo is None:
-        updated = updated.replace(tzinfo=timezone.utc)
-    return (datetime.now(timezone.utc) - updated).total_seconds() < _PENDING_STALE_SECONDS
+        updated = updated.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - updated).total_seconds() < _PENDING_STALE_SECONDS
 
 
 def _rss_search_for_comparison(query_text: str) -> list[dict[str, Any]]:
@@ -1839,7 +1925,9 @@ def _run_article_comparison_job(
 
         # Read-only lookup for any already-saved Articles metadata / cached images
         existing_db_by_canonical: dict[str, dict[str, Any]] = {}
-        cand_links = [c.get("link") for c in candidates if isinstance(c.get("link"), str)]
+        cand_links = [
+            c.get("link") for c in candidates if isinstance(c.get("link"), str)
+        ]
         cached_imgs = _rss_image_cache.get_many(cand_links) if cand_links else {}
         if cand_links:
             cand_canonicals = list(
@@ -1848,9 +1936,7 @@ def _run_article_comparison_job(
             db = session_factory()
             try:
                 rows = (
-                    db.query(Articles)
-                    .filter(Articles.link.in_(cand_canonicals))
-                    .all()
+                    db.query(Articles).filter(Articles.link.in_(cand_canonicals)).all()
                 )
                 for row in rows:
                     existing_db_by_canonical[row.link] = {
@@ -1893,7 +1979,7 @@ def _run_article_comparison_job(
             "overall_comparison": comparison_result["overall_comparison"],
         }
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         model_name = get_active_gemini_model()
 
         db = session_factory()
@@ -1920,7 +2006,9 @@ def _run_article_comparison_job(
             db.commit()
         except SQLAlchemyError:
             db.rollback()
-            logger.exception("Database error saving completed comparison for id=%s", article_id)
+            logger.exception(
+                "Database error saving completed comparison for id=%s", article_id
+            )
         finally:
             db.close()
     except Exception as exc:
@@ -1942,7 +2030,7 @@ def _run_article_comparison_job(
             if record is not None:
                 record.status = "failed"
                 record.error_message = safe_msg[:500]
-                record.updated_at = datetime.now(timezone.utc)
+                record.updated_at = datetime.now(UTC)
                 db.commit()
         except SQLAlchemyError:
             db.rollback()
@@ -1985,7 +2073,7 @@ def _start_or_reuse_comparison(
         )
 
     user_api_key = _require_user_api_key(current_user)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     model_name = get_active_gemini_model()
 
     with _comparison_jobs_lock:
@@ -2044,7 +2132,9 @@ def _start_or_reuse_comparison(
             )
         except SQLAlchemyError as exc:
             db.rollback()
-            logger.exception("Database error initiating comparison for article id=%s", article.id)
+            logger.exception(
+                "Database error initiating comparison for article id=%s", article.id
+            )
             raise HTTPException(
                 status_code=500, detail="Database error initiating comparison."
             ) from exc
@@ -2111,7 +2201,9 @@ def compare_article(
         article = db.query(Articles).filter(Articles.id == article_id).first()
     except SQLAlchemyError as exc:
         db.rollback()
-        logger.exception("Database error loading article id=%s for comparison", article_id)
+        logger.exception(
+            "Database error loading article id=%s for comparison", article_id
+        )
         raise HTTPException(
             status_code=500, detail="Database error while loading article."
         ) from exc
@@ -2144,7 +2236,9 @@ def get_article_comparison_status(
         )
     except SQLAlchemyError as exc:
         db.rollback()
-        logger.exception("Database error loading comparison status for id=%s", article_id)
+        logger.exception(
+            "Database error loading comparison status for id=%s", article_id
+        )
         raise HTTPException(
             status_code=500, detail="Database error while loading comparison status."
         ) from exc
@@ -2212,8 +2306,8 @@ def _is_fact_check_pending_fresh(record: ArticleFactCheck | None) -> bool:
     if updated is None:
         return False
     if updated.tzinfo is None:
-        updated = updated.replace(tzinfo=timezone.utc)
-    return (datetime.now(timezone.utc) - updated).total_seconds() < _PENDING_STALE_SECONDS
+        updated = updated.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - updated).total_seconds() < _PENDING_STALE_SECONDS
 
 
 def _run_article_fact_check_job(
@@ -2253,13 +2347,19 @@ def _run_article_fact_check_job(
         )
 
         def _lookup_existing_articles(links: list[str]) -> dict[str, dict[str, Any]]:
-            canonicals = list(dict.fromkeys(canonicalize_article_url(l) or l for l in links if l))
+            canonicals = list(
+                dict.fromkeys(canonicalize_article_url(l) or l for l in links if l)
+            )
             if not canonicals:
                 return {}
             lookup_db = session_factory()
             found: dict[str, dict[str, Any]] = {}
             try:
-                rows = lookup_db.query(Articles).filter(Articles.link.in_(canonicals)).all()
+                rows = (
+                    lookup_db.query(Articles)
+                    .filter(Articles.link.in_(canonicals))
+                    .all()
+                )
                 for row in rows:
                     found[row.link] = {"content": row.content, "img_url": row.img_url}
             except SQLAlchemyError:
@@ -2286,7 +2386,7 @@ def _run_article_fact_check_job(
             api_key=user_api_key,
         )
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         model_name = get_active_gemini_model()
 
         db = session_factory()
@@ -2313,7 +2413,9 @@ def _run_article_fact_check_job(
             db.commit()
         except SQLAlchemyError:
             db.rollback()
-            logger.exception("Database error saving completed fact-check for id=%s", article_id)
+            logger.exception(
+                "Database error saving completed fact-check for id=%s", article_id
+            )
         finally:
             db.close()
     except Exception as exc:
@@ -2333,7 +2435,7 @@ def _run_article_fact_check_job(
             if record is not None:
                 record.status = "failed"
                 record.error_message = safe_msg[:500]
-                record.updated_at = datetime.now(timezone.utc)
+                record.updated_at = datetime.now(UTC)
                 db.commit()
         except SQLAlchemyError:
             db.rollback()
@@ -2375,7 +2477,7 @@ def _start_or_reuse_fact_check(
         )
 
     user_api_key = _require_user_api_key(current_user)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     model_name = get_active_gemini_model()
 
     with _fact_check_jobs_lock:
@@ -2434,7 +2536,9 @@ def _start_or_reuse_fact_check(
             )
         except SQLAlchemyError as exc:
             db.rollback()
-            logger.exception("Database error initiating fact-check for article id=%s", article.id)
+            logger.exception(
+                "Database error initiating fact-check for article id=%s", article.id
+            )
             raise HTTPException(
                 status_code=500, detail="Database error initiating fact-check."
             ) from exc
@@ -2501,7 +2605,9 @@ def fact_check_article(
         article = db.query(Articles).filter(Articles.id == article_id).first()
     except SQLAlchemyError as exc:
         db.rollback()
-        logger.exception("Database error loading article id=%s for fact-check", article_id)
+        logger.exception(
+            "Database error loading article id=%s for fact-check", article_id
+        )
         raise HTTPException(
             status_code=500, detail="Database error while loading article."
         ) from exc
@@ -2534,7 +2640,9 @@ def get_article_fact_check_status(
         )
     except SQLAlchemyError as exc:
         db.rollback()
-        logger.exception("Database error loading fact-check status for id=%s", article_id)
+        logger.exception(
+            "Database error loading fact-check status for id=%s", article_id
+        )
         raise HTTPException(
             status_code=500, detail="Database error while loading fact-check status."
         ) from exc
@@ -2623,8 +2731,8 @@ def _is_briefing_pending_fresh(
     if updated is None:
         return False
     if updated.tzinfo is None:
-        updated = updated.replace(tzinfo=timezone.utc)
-    return (datetime.now(timezone.utc) - updated).total_seconds() < _PENDING_STALE_SECONDS
+        updated = updated.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - updated).total_seconds() < _PENDING_STALE_SECONDS
 
 
 def _get_homepage_rss_items_for_briefing() -> list[dict[str, Any]]:
@@ -2672,15 +2780,13 @@ def _run_audio_briefing_job(
             briefing_date_str=job_key[0],
         )
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         model_name = get_active_gemini_model()
 
         db = session_factory()
         try:
             record = (
-                db.query(AudioBriefing)
-                .filter(AudioBriefing.id == briefing_id)
-                .first()
+                db.query(AudioBriefing).filter(AudioBriefing.id == briefing_id).first()
             )
             if record is not None:
                 record.status = "completed"
@@ -2696,13 +2802,17 @@ def _run_audio_briefing_job(
                     }
                 )
                 record.articles_json = json.dumps(generated["articles"])
-                record.estimated_duration_seconds = generated["estimated_duration_seconds"]
+                record.estimated_duration_seconds = generated[
+                    "estimated_duration_seconds"
+                ]
                 record.source_context_mode = generated["source_context_mode"]
                 record.updated_at = now
                 db.commit()
         except SQLAlchemyError:
             db.rollback()
-            logger.exception("Database error saving completed briefing id=%s", briefing_id)
+            logger.exception(
+                "Database error saving completed briefing id=%s", briefing_id
+            )
         finally:
             db.close()
     except Exception as exc:
@@ -2716,14 +2826,12 @@ def _run_audio_briefing_job(
         db = session_factory()
         try:
             record = (
-                db.query(AudioBriefing)
-                .filter(AudioBriefing.id == briefing_id)
-                .first()
+                db.query(AudioBriefing).filter(AudioBriefing.id == briefing_id).first()
             )
             if record is not None:
                 record.status = "failed"
                 record.error_message = safe_msg[:500]
-                record.updated_at = datetime.now(timezone.utc)
+                record.updated_at = datetime.now(UTC)
                 db.commit()
         except SQLAlchemyError:
             db.rollback()
@@ -2747,7 +2855,7 @@ def generate_audio_briefing(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    today_utc = datetime.now(timezone.utc).date()
+    today_utc = datetime.now(UTC).date()
     job_key = (today_utc.isoformat(), duration_type)
 
     try:
@@ -2786,7 +2894,7 @@ def generate_audio_briefing(
         )
 
     user_api_key = _require_user_api_key(current_user)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     model_name = get_active_gemini_model()
 
     with _briefing_jobs_lock:
@@ -2878,13 +2986,15 @@ def generate_audio_briefing(
 
 @app.get("/briefings/latest", response_model=AudioBriefingResponse)
 def get_latest_audio_briefing(
-    duration_type: Optional[str] = Query(
+    duration_type: str | None = Query(
         None, description="Optional duration filter: quick, standard, or detailed"
     ),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    check_rate_limit("briefings_read", str(current_user.id), limit=60, window_seconds=60.0)
+    check_rate_limit(
+        "briefings_read", str(current_user.id), limit=60, window_seconds=60.0
+    )
     normalized_duration: str | None = None
     if duration_type is not None:
         cleaned = duration_type.strip().lower()
@@ -2932,14 +3042,12 @@ def get_audio_briefing_by_id(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    check_rate_limit("briefings_read", str(current_user.id), limit=60, window_seconds=60.0)
+    check_rate_limit(
+        "briefings_read", str(current_user.id), limit=60, window_seconds=60.0
+    )
     try:
         _ensure_briefing_table_once(db)
-        record = (
-            db.query(AudioBriefing)
-            .filter(AudioBriefing.id == briefing_id)
-            .first()
-        )
+        record = db.query(AudioBriefing).filter(AudioBriefing.id == briefing_id).first()
     except SQLAlchemyError as exc:
         db.rollback()
         logger.exception("Database error loading audio briefing id=%s", briefing_id)
