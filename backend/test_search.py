@@ -4524,6 +4524,110 @@ class SecurityHardeningTests(unittest.TestCase):
             ],
         )
 
+    def test_gnews_batch_resolution_and_429_cooldown(self):
+        import image_extractor
+
+        url1 = "https://news.google.com/rss/articles/CBMiTestBatchOne?oc=5"
+        url2 = "https://news.google.com/rss/articles/CBMiTestBatchTwo?oc=5"
+        rpc_calls = []
+
+        class FakeResp:
+            def __init__(self, url, text):
+                self._url = url
+                self._data = text.encode("utf-8")
+                self.headers = {"Content-Type": "text/html"}
+
+            def geturl(self):
+                return self._url
+
+            def read(self, n=-1):
+                return self._data[:n] if n >= 0 else self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_open(self_opener, req, timeout=None):
+            req_url = req.full_url if hasattr(req, "full_url") else req
+            if "CBMiTestBatchOne" in req_url:
+                return FakeResp(req_url, '<div data-n-a-id="id1" data-n-a-ts="100" data-n-a-sg="sig1"></div>')
+            if "CBMiTestBatchTwo" in req_url:
+                return FakeResp(req_url, '<div data-n-a-id="id2" data-n-a-ts="200" data-n-a-sg="sig2"></div>')
+            if "batchexecute" in req_url:
+                rpc_calls.append(req_url)
+                body = json.dumps(
+                    [
+                        [
+                            "wrb.fr",
+                            "Fbv4je",
+                            json.dumps(["garturlres", "https://pub1.example.com/a", 1]),
+                            None,
+                            None,
+                            None,
+                            "1",
+                        ],
+                        [
+                            "wrb.fr",
+                            "Fbv4je",
+                            json.dumps(["garturlres", "https://pub2.example.com/b", 1]),
+                            None,
+                            None,
+                            None,
+                            "2",
+                        ],
+                    ]
+                )
+                return FakeResp(req_url, ")]}'\n\n" + body)
+            raise AssertionError(f"Unexpected URL: {req_url}")
+
+        _resolved_url_cache.clear()
+        _negative_cache.clear()
+        image_extractor._gnews_rate_limited_until = 0.0
+
+        with patch(
+            "image_extractor.socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+        ), patch(
+            "image_extractor.urllib.request.OpenerDirector.open",
+            new=fake_open,
+        ):
+            resolved = image_extractor.resolve_google_news_urls_batch([url1, url2])
+            self.assertEqual(len(rpc_calls), 1)
+            self.assertEqual(
+                set(resolved.values()),
+                {"https://pub1.example.com/a", "https://pub2.example.com/b"},
+            )
+
+        # HTTP 429 activates cooldown and does not poison _negative_cache
+        url3 = "https://news.google.com/rss/articles/CBMiTestBatch429?oc=5"
+        calls_429 = []
+
+        def fake_429_open(self_opener, req, timeout=None):
+            req_url = req.full_url if hasattr(req, "full_url") else req
+            calls_429.append(req_url)
+            if "CBMiTestBatch429" in req_url:
+                return FakeResp(req_url, '<div data-n-a-id="id3" data-n-a-ts="300" data-n-a-sg="sig3"></div>')
+            raise HTTPError(req_url, 429, "Too Many Requests", {"Retry-After": "120"}, BytesIO(b""))
+
+        try:
+            with patch(
+                "image_extractor.socket.getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            ), patch(
+                "image_extractor.urllib.request.OpenerDirector.open",
+                new=fake_429_open,
+            ):
+                self.assertIsNone(fetch_opengraph_image(url3))
+                self.assertTrue(image_extractor._is_gnews_rate_limited())
+                self.assertFalse(is_negatively_cached(url3))
+                count_after_429 = len(calls_429)
+                self.assertIsNone(image_extractor.resolve_google_news_url(url3))
+                self.assertEqual(len(calls_429), count_after_429)
+        finally:
+            image_extractor._gnews_rate_limited_until = 0.0
+
     def test_rss_fetch_blocks_unsafe_schemes_and_private_targets(self):
         with patch(
             "image_extractor.build_safe_opener",

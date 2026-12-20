@@ -65,6 +65,13 @@ _GNEWS_ATTR_ID_RE = re.compile(r'data-n-a-id=["\']([^"\']+)["\']')
 _GNEWS_ATTR_TS_RE = re.compile(r'data-n-a-ts=["\']([^"\']+)["\']')
 _GNEWS_ATTR_SG_RE = re.compile(r'data-n-a-sg=["\']([^"\']+)["\']')
 
+_GNEWS_RATE_LIMIT_DEFAULT_SECONDS = 90.0
+_GNEWS_RATE_LIMIT_MIN_SECONDS = 30.0
+_GNEWS_RATE_LIMIT_MAX_SECONDS = 300.0
+_GNEWS_BATCH_SIZE = 10
+_gnews_get_semaphore = threading.BoundedSemaphore(3)
+_gnews_rate_limited_until = 0.0
+
 # Bounded cache of URLs that recently yielded no metadata image to avoid hammering
 # unreachable or image-less pages on repeated pagination/searches.
 _negative_cache: dict[str, float] = {}
@@ -73,6 +80,48 @@ _fetched_html_cache: dict[str, tuple[float, str]] = {}
 _FETCHED_HTML_CACHE_TTL_SECONDS = 600.0
 _FETCHED_HTML_CACHE_MAX_SIZE = 100
 _cache_lock = threading.Lock()
+
+
+def _is_gnews_rate_limited() -> bool:
+    with _cache_lock:
+        return time.monotonic() < _gnews_rate_limited_until
+
+
+def _record_gnews_rate_limit(exc: urllib.error.HTTPError, stage: str) -> None:
+    global _gnews_rate_limited_until
+    retry_after_raw = None
+    if exc.headers is not None:
+        retry_after_raw = exc.headers.get("Retry-After")
+    cooldown = _GNEWS_RATE_LIMIT_DEFAULT_SECONDS
+    if retry_after_raw:
+        try:
+            cooldown = float(str(retry_after_raw).strip())
+        except ValueError:
+            cooldown = _GNEWS_RATE_LIMIT_DEFAULT_SECONDS
+    cooldown = max(
+        _GNEWS_RATE_LIMIT_MIN_SECONDS,
+        min(_GNEWS_RATE_LIMIT_MAX_SECONDS, cooldown),
+    )
+    now = time.monotonic()
+    with _cache_lock:
+        was_limited = now < _gnews_rate_limited_until
+        _gnews_rate_limited_until = max(_gnews_rate_limited_until, now + cooldown)
+    if not was_limited:
+        logger.warning(
+            "Google News %s returned HTTP 429; pausing Google News URL resolution for %.0fs",
+            stage,
+            cooldown,
+        )
+
+
+def _store_resolved_url(article_url: str, resolved_url: str) -> None:
+    cache_key = _cache_url_key(article_url)
+    with _cache_lock:
+        if len(_resolved_url_cache) >= _NEGATIVE_CACHE_MAX_SIZE:
+            oldest = next(iter(_resolved_url_cache), None)
+            if oldest is not None:
+                _resolved_url_cache.pop(oldest, None)
+        _resolved_url_cache[cache_key] = resolved_url
 
 
 def _cache_url_key(article_url: str | None) -> str:
@@ -753,28 +802,18 @@ def _decode_legacy_google_news_url(article_url: str) -> str | None:
     return None
 
 
-def resolve_google_news_url(
-    article_url: str, timeout: float = _GNEWS_RESOLVE_TIMEOUT_SECONDS
-) -> str | None:
-    """Resolve a Google News RSS wrapper link to the original publisher URL."""
-    cache_key = _cache_url_key(article_url)
-    with _cache_lock:
-        cached = _resolved_url_cache.get(cache_key)
-    if cached:
-        return cached
-
-    legacy_url = _decode_legacy_google_news_url(article_url)
-    if legacy_url:
-        logger.info("Resolved legacy Google News URL %s -> %s", article_url, legacy_url)
-        with _cache_lock:
-            _resolved_url_cache[cache_key] = legacy_url
-        return legacy_url
-
+def _extract_gnews_wrapper_params(
+    article_url: str,
+    opener: urllib.request.OpenerDirector,
+    timeout: float,
+) -> tuple[str | None, tuple[str, str, str] | None]:
+    """Fetch a Google News wrapper page and return (direct_url, (n_id, n_ts, n_sg))."""
+    if _is_gnews_rate_limited():
+        return None, None
     if not is_safe_fetch_url(article_url):
         logger.warning("Blocked unsafe Google News URL: %s", article_url)
-        return None
+        return None, None
 
-    opener = build_safe_opener(max_redirects=_MAX_REDIRECTS)
     page_req = urllib.request.Request(
         article_url,
         headers={
@@ -785,40 +824,47 @@ def resolve_google_news_url(
     )
 
     try:
-        with opener.open(page_req, timeout=timeout) as resp:
-            final_url = resp.geturl() or article_url
-            if (
-                final_url
-                and not is_google_news_article_url(final_url)
-                and (urlparse(final_url).hostname or "").lower() != "news.google.com"
-            ):
-                if is_safe_fetch_url(final_url):
-                    logger.info(
-                        "Google News URL redirected directly %s -> %s",
-                        article_url,
-                        final_url,
-                    )
-                    return final_url
-                return None
+        with _gnews_get_semaphore:
+            if _is_gnews_rate_limited():
+                return None, None
+            with opener.open(page_req, timeout=timeout) as resp:
+                final_url = resp.geturl() or article_url
+                if (
+                    final_url
+                    and not is_google_news_article_url(final_url)
+                    and (urlparse(final_url).hostname or "").lower() != "news.google.com"
+                ):
+                    if is_safe_fetch_url(final_url):
+                        logger.info(
+                            "Google News URL redirected directly %s -> %s",
+                            article_url,
+                            final_url,
+                        )
+                        _store_resolved_url(article_url, final_url)
+                        return final_url, None
+                    return None, None
 
-            raw_bytes = resp.read(_MAX_GNEWS_HTML_BYTES)
-            raw_bytes = safe_decompress_bytes(
-                raw_bytes,
-                resp.headers.get("Content-Encoding"),
-                _MAX_GNEWS_HTML_BYTES,
-            )
-            html_text = raw_bytes.decode("utf-8", errors="replace")
+                raw_bytes = resp.read(_MAX_GNEWS_HTML_BYTES)
+                raw_bytes = safe_decompress_bytes(
+                    raw_bytes,
+                    resp.headers.get("Content-Encoding"),
+                    _MAX_GNEWS_HTML_BYTES,
+                )
+                html_text = raw_bytes.decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            _record_gnews_rate_limit(exc, "article page")
+            return None, None
         logger.warning(
             "Google News article page fetch failed status=%s reason=%r url=%s",
             exc.code,
             exc.reason,
             article_url,
         )
-        return None
+        return None, None
     except Exception as exc:
         logger.warning("Google News article page fetch failed url=%r: %s", article_url, exc)
-        return None
+        return None, None
 
     id_match = _GNEWS_ATTR_ID_RE.search(html_text)
     ts_match = _GNEWS_ATTR_TS_RE.search(html_text)
@@ -830,21 +876,18 @@ def resolve_google_news_url(
             article_url,
             len(html_text),
         )
-        return None
+        return None, None
 
     n_id = (
         id_match.group(1)
         if id_match
         else urlparse(article_url).path.rstrip("/").split("/")[-1]
     )
-    n_ts = ts_match.group(1)
-    n_sg = sg_match.group(1)
+    return None, (n_id, ts_match.group(1), sg_match.group(1))
 
-    batchexecute_url = "https://news.google.com/_/DotsSplashUi/data/batchexecute"
-    if not is_safe_fetch_url(batchexecute_url):
-        return None
 
-    inner_req = json.dumps(
+def _build_garturlreq_json(n_id: str, n_ts: str, n_sg: str) -> str:
+    return json.dumps(
         [
             "garturlreq",
             [
@@ -867,63 +910,185 @@ def resolve_google_news_url(
         ],
         separators=(",", ":"),
     )
-    form_body = urllib.parse.urlencode(
-        {"f.req": json.dumps([[["Fbv4je", inner_req]]])}
-    ).encode("utf-8")
 
-    rpc_req = urllib.request.Request(
-        batchexecute_url,
-        data=form_body,
-        headers={
-            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-            "User-Agent": _USER_AGENT,
-        },
-        method="POST",
-    )
 
-    try:
-        with opener.open(rpc_req, timeout=timeout) as rpc_resp:
-            rpc_text = rpc_resp.read(65536).decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        logger.warning(
-            "Google News batchexecute failed status=%s reason=%r url=%s",
-            exc.code,
-            exc.reason,
-            article_url,
-        )
-        return None
-    except Exception as exc:
-        logger.warning("Google News batchexecute failed url=%r: %s", article_url, exc)
-        return None
+def resolve_google_news_urls_batch(
+    article_urls: list[str], timeout: float = _GNEWS_RESOLVE_TIMEOUT_SECONDS
+) -> dict[str, str]:
+    """Batch-resolve Google News RSS wrapper URLs via a minimal number of batchexecute POSTs."""
+    resolved_map: dict[str, str] = {}
+    unique_urls = list(dict.fromkeys(u for u in article_urls if u))
+    if not unique_urls:
+        return resolved_map
 
-    for line in rpc_text.splitlines():
-        if "garturlres" not in line:
+    pending_fetch: list[str] = []
+    for article_url in unique_urls:
+        cache_key = _cache_url_key(article_url)
+        with _cache_lock:
+            cached = _resolved_url_cache.get(cache_key)
+        if cached:
+            resolved_map[article_url] = cached
             continue
-        try:
-            outer = json.loads(line)
-            inner = json.loads(outer[0][2])
-            resolved_url = inner[1] if len(inner) > 1 else None
-        except Exception as exc:
-            logger.warning("Failed to parse batchexecute response for %s: %s", article_url, exc)
-            return None
 
-        if isinstance(resolved_url, str) and is_safe_fetch_url(resolved_url):
-            logger.info("Resolved Google News URL %s -> %s", article_url, resolved_url)
-            with _cache_lock:
-                if len(_resolved_url_cache) >= _NEGATIVE_CACHE_MAX_SIZE:
-                    oldest = next(iter(_resolved_url_cache), None)
-                    if oldest is not None:
-                        _resolved_url_cache.pop(oldest, None)
-                _resolved_url_cache[cache_key] = resolved_url
-            return resolved_url
+        legacy_url = _decode_legacy_google_news_url(article_url)
+        if legacy_url:
+            logger.info("Resolved legacy Google News URL %s -> %s", article_url, legacy_url)
+            _store_resolved_url(article_url, legacy_url)
+            resolved_map[article_url] = legacy_url
+            continue
 
-        logger.warning(
-            "Rejected resolved publisher URL %r for %s", resolved_url, article_url
+        pending_fetch.append(article_url)
+
+    if not pending_fetch or _is_gnews_rate_limited():
+        return resolved_map
+
+    opener = build_safe_opener(max_redirects=_MAX_REDIRECTS)
+    rpc_items: list[tuple[str, str, str, str]] = []
+    if len(pending_fetch) == 1:
+        url = pending_fetch[0]
+        direct_url, params = _extract_gnews_wrapper_params(url, opener, timeout)
+        if direct_url:
+            resolved_map[url] = direct_url
+        elif params is not None:
+            rpc_items.append((url, params[0], params[1], params[2]))
+    else:
+        with ThreadPoolExecutor(max_workers=min(3, len(pending_fetch))) as pool:
+            futures = {
+                pool.submit(_extract_gnews_wrapper_params, url, opener, timeout): url
+                for url in pending_fetch
+            }
+            for future in as_completed(futures):
+                url = futures[future]
+                try:
+                    direct_url, params = future.result()
+                except Exception:
+                    continue
+                if direct_url:
+                    resolved_map[url] = direct_url
+                elif params is not None:
+                    rpc_items.append((url, params[0], params[1], params[2]))
+
+    if not rpc_items or _is_gnews_rate_limited():
+        return resolved_map
+
+    batchexecute_url = "https://news.google.com/_/DotsSplashUi/data/batchexecute"
+    if not is_safe_fetch_url(batchexecute_url):
+        return resolved_map
+
+    for start in range(0, len(rpc_items), _GNEWS_BATCH_SIZE):
+        if _is_gnews_rate_limited():
+            break
+        chunk = rpc_items[start : start + _GNEWS_BATCH_SIZE]
+        if len(chunk) == 1:
+            req_envelope = [[["Fbv4je", _build_garturlreq_json(chunk[0][1], chunk[0][2], chunk[0][3])]]]
+            by_rpc_id: dict[str, str] = {"generic": chunk[0][0]}
+        else:
+            req_envelope = [
+                [
+                    [
+                        "Fbv4je",
+                        _build_garturlreq_json(n_id, n_ts, n_sg),
+                        None,
+                        str(idx + 1),
+                    ]
+                    for idx, (_url, n_id, n_ts, n_sg) in enumerate(chunk)
+                ]
+            ]
+            by_rpc_id = {str(idx + 1): url for idx, (url, *_rest) in enumerate(chunk)}
+
+        form_body = urllib.parse.urlencode(
+            {"f.req": json.dumps(req_envelope, separators=(",", ":"))}
+        ).encode("utf-8")
+        rpc_req = urllib.request.Request(
+            batchexecute_url,
+            data=form_body,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                "User-Agent": _USER_AGENT,
+            },
+            method="POST",
         )
-        return None
 
-    logger.warning("No garturlres found in batchexecute response for %s", article_url)
-    return None
+        try:
+            with opener.open(rpc_req, timeout=timeout) as rpc_resp:
+                max_rpc_bytes = max(65536, 16384 * len(chunk))
+                rpc_raw = rpc_resp.read(max_rpc_bytes)
+                rpc_raw = safe_decompress_bytes(
+                    rpc_raw,
+                    rpc_resp.headers.get("Content-Encoding") if getattr(rpc_resp, "headers", None) else None,
+                    max_rpc_bytes,
+                )
+                rpc_text = rpc_raw.decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                _record_gnews_rate_limit(exc, "batchexecute")
+                break
+            logger.warning(
+                "Google News batchexecute failed status=%s reason=%r batch_size=%d",
+                exc.code,
+                exc.reason,
+                len(chunk),
+            )
+            continue
+        except Exception as exc:
+            logger.warning(
+                "Google News batchexecute failed batch_size=%d: %s", len(chunk), exc
+            )
+            continue
+
+        seq_idx = 0
+        for line in rpc_text.splitlines():
+            if "garturlres" not in line:
+                continue
+            try:
+                outer = json.loads(line)
+            except Exception as exc:
+                logger.warning("Failed to parse batchexecute line: %s", exc)
+                continue
+            if not isinstance(outer, list):
+                continue
+            for entry in outer:
+                if (
+                    not isinstance(entry, list)
+                    or len(entry) < 3
+                    or entry[0] != "wrb.fr"
+                    or entry[1] != "Fbv4je"
+                    or not isinstance(entry[2], str)
+                ):
+                    continue
+                try:
+                    inner = json.loads(entry[2])
+                    resolved_url = inner[1] if isinstance(inner, list) and len(inner) > 1 else None
+                except Exception:
+                    continue
+
+                rpc_id = str(entry[6]) if len(entry) > 6 and entry[6] is not None else ""
+                orig_url = by_rpc_id.get(rpc_id)
+                if not orig_url and seq_idx < len(chunk):
+                    orig_url = chunk[seq_idx][0]
+                seq_idx += 1
+
+                if not orig_url:
+                    continue
+                if isinstance(resolved_url, str) and is_safe_fetch_url(resolved_url):
+                    logger.info("Resolved Google News URL %s -> %s", orig_url, resolved_url)
+                    _store_resolved_url(orig_url, resolved_url)
+                    resolved_map[orig_url] = resolved_url
+                else:
+                    logger.warning(
+                        "Rejected resolved publisher URL %r for %s", resolved_url, orig_url
+                    )
+
+    return resolved_map
+
+
+def resolve_google_news_url(
+    article_url: str, timeout: float = _GNEWS_RESOLVE_TIMEOUT_SECONDS
+) -> str | None:
+    """Resolve a Google News RSS wrapper link to the original publisher URL."""
+    if not article_url:
+        return None
+    return resolve_google_news_urls_batch([article_url], timeout=timeout).get(article_url)
 
 
 def fetch_opengraph_image(
@@ -942,7 +1107,8 @@ def fetch_opengraph_image(
             article_url, timeout=max(timeout, _GNEWS_RESOLVE_TIMEOUT_SECONDS)
         )
         if not target_url:
-            _mark_negative_cache(article_url)
+            if not _is_gnews_rate_limited():
+                _mark_negative_cache(article_url)
             return None
 
     if not is_safe_fetch_url(target_url):
@@ -1027,10 +1193,47 @@ def fetch_opengraph_images_batch(
         return {}
 
     results: dict[Any, str] = {}
-    executor = ThreadPoolExecutor(max_workers=min(max_workers, len(url_by_id)))
+    dispatch_items: list[tuple[Any, str]] = list(url_by_id.items())
+
+    # Batch-resolve Google News URLs first so 10-20 articles use 1-2 batchexecute POSTs
+    # instead of bursting concurrent RPCs and triggering HTTP 429 on shared egress IPs.
+    if (
+        getattr(fetch_opengraph_image, "__module__", "") == "image_extractor"
+        and getattr(resolve_google_news_url, "__module__", "") == "image_extractor"
+    ):
+        gnews_urls = [
+            url
+            for _aid, url in dispatch_items
+            if url and not _is_negatively_cached(url) and is_google_news_article_url(url)
+        ]
+        if gnews_urls:
+            resolved_gnews = resolve_google_news_urls_batch(
+                gnews_urls, timeout=max(per_request_timeout, _GNEWS_RESOLVE_TIMEOUT_SECONDS)
+            )
+            filtered: list[tuple[Any, str]] = []
+            for article_id, url in dispatch_items:
+                if (
+                    url
+                    and is_google_news_article_url(url)
+                    and url not in resolved_gnews
+                    and _is_gnews_rate_limited()
+                ):
+                    if on_result is not None:
+                        try:
+                            on_result(article_id, None)
+                        except Exception:
+                            logger.debug("Image enrichment callback failed for %r", article_id, exc_info=True)
+                    continue
+                filtered.append((article_id, url))
+            dispatch_items = filtered
+
+    if not dispatch_items:
+        return results
+
+    executor = ThreadPoolExecutor(max_workers=min(max_workers, len(dispatch_items)))
     future_to_id = {
         executor.submit(fetch_opengraph_image, url, per_request_timeout): article_id
-        for article_id, url in url_by_id.items()
+        for article_id, url in dispatch_items
     }
 
     try:
