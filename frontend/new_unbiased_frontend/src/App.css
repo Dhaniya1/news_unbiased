@@ -383,16 +383,6 @@
   color: var(--ink-muted);
 }
 
-.saved-badge {
-  background-color: var(--bg-subtle);
-  border: 1px solid var(--border-paper);
-  color: var(--accent);
-  padding: 0.24rem 0.68rem;
-  border-radius: 999px;
-  font-size: 0.8rem;
-  font-weight: 600;
-}
-
 .article-grid {
   list-style: none;
   margin: 0;
@@ -920,9 +910,13 @@
   }
 }
 
-@media (max-width: 640px) {
+@media (max-width: 768px) {
   .topbar-inner {
     gap: 0.7rem;
+  }
+
+  .topbar-actions {
+    margin-left: auto;
   }
 
   .search-form {
@@ -930,7 +924,9 @@
     flex: 1 1 100%;
     max-width: none;
   }
+}
 
+@media (max-width: 640px) {
   .article-grid,
   .workspace-layout.has-analysis-pane .article-grid {
     grid-template-columns: 1fr;
@@ -943,6 +939,106 @@
   .user-dropdown {
     width: min(296px, calc(100vw - 2rem));
   }
+}
+
+.mobile-article-header {
+  border-bottom: 1px solid var(--border-paper);
+}
+
+.mobile-article-topbar-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding-top: 0.75rem;
+  padding-bottom: 0.75rem;
+}
+
+.mobile-back-button,
+.pane-back-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.5rem 0.9rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-paper);
+  background-color: var(--bg-paper);
+  color: var(--ink);
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.mobile-back-button:hover,
+.pane-back-button:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background-color: var(--bg-subtle);
+}
+
+.main-content.is-mobile-article-page {
+  max-width: none;
+  padding: 0 0 2.5rem;
+}
+
+.analysis-pane.is-mobile-page {
+  position: static;
+  top: auto;
+  max-height: none;
+  overflow-y: visible;
+  width: 100%;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.analysis-pane.is-mobile-page .analysis-pane-topbar {
+  position: static;
+  background: transparent;
+  border-bottom: none;
+  padding: 0.9rem 1rem 0.25rem;
+}
+
+.analysis-pane.is-mobile-page .pane-media {
+  max-height: 260px;
+}
+
+.analysis-pane.is-mobile-page .pane-body {
+  padding: 0.9rem 1rem 1.5rem;
+}
+
+.analysis-pane.is-mobile-page .pane-title {
+  font-size: 1.45rem;
+  line-height: 1.3;
+  margin: 0.45rem 0 1.1rem;
+}
+
+.analysis-pane.is-mobile-page .analysis-sections {
+  gap: 1.1rem;
+}
+
+.analysis-pane.is-mobile-page .analysis-section {
+  background: transparent;
+  border: none;
+  border-top: 1px solid var(--border-paper);
+  border-radius: 0;
+  padding: 1rem 0 0;
+}
+
+.analysis-pane.is-mobile-page .comparison-prompt-box,
+.analysis-pane.is-mobile-page .comparison-card,
+.analysis-pane.is-mobile-page .comparison-block,
+.analysis-pane.is-mobile-page .factcheck-claim-card {
+  background-color: var(--surface);
+}
+
+.analysis-pane.is-mobile-page .pane-footer {
+  border-top: 1px solid var(--border-paper);
+  padding-top: 1rem;
+  margin-top: 1.35rem;
+  flex-wrap: wrap;
 }
 
 .error-actions {
@@ -1068,6 +1164,64 @@
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
+}
+
+.user-dropdown-options {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.menu-option-button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.54rem 0.82rem;
+  border-radius: 10px;
+  border: 1px solid var(--border-paper);
+  background-color: var(--bg-paper);
+  color: var(--ink);
+  font-size: 0.86rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.menu-option-button:hover {
+  border-color: var(--accent);
+  background-color: var(--bg-subtle);
+}
+
+.menu-option-button.is-active {
+  border-color: var(--accent);
+  background-color: var(--accent);
+  color: #ffffff;
+}
+
+.menu-option-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.48rem;
+}
+
+.menu-option-state {
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 0.12rem 0.48rem;
+  border-radius: 999px;
+  background-color: var(--surface);
+  color: var(--ink-muted);
+  border: 1px solid var(--border-paper);
+}
+
+.menu-option-button.is-active .menu-option-state {
+  background-color: rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+  border-color: transparent;
 }
 
 .menu-action-button {

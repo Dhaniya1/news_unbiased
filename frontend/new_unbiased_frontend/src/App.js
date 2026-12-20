@@ -32,6 +32,7 @@ import logo from './assets/logo.jpg';
 import './App.css';
 
 const PAGE_SIZE = 15;
+const MOBILE_ARTICLE_PAGE_QUERY = '(max-width: 768px)';
 const CATEGORY_CLIENT_CACHE_TTL_MS = 240_000;
 const THEME_STORAGE_KEY = 'news_unbiased_theme';
 const TOKEN_STORAGE_KEY = 'news_unbiased_token';
@@ -101,6 +102,16 @@ function getInitialTheme() {
     // Ignore storage access errors.
   }
   return 'light';
+}
+
+function getInitialIsMobile() {
+  if (typeof window === 'undefined') {
+    return false;
+  }
+  if (typeof window.matchMedia === 'function') {
+    return window.matchMedia(MOBILE_ARTICLE_PAGE_QUERY).matches;
+  }
+  return typeof window.innerWidth === 'number' && window.innerWidth <= 768;
 }
 
 function getInitialToken() {
@@ -1228,6 +1239,7 @@ function ArticleAnalysisPanel({
   factCheckStatusText,
   factCheckError,
   isSignedIn,
+  isMobilePage = false,
   onClose,
   onRetry,
   onReanalyze,
@@ -1279,22 +1291,26 @@ function ArticleAnalysisPanel({
     typeof error === 'string' &&
     /api key|gemini_api_key|log in|authentication/i.test(error);
 
+  const ContainerTag = isMobilePage ? 'section' : 'aside';
+
   return (
-    <aside
-      className="analysis-pane"
+    <ContainerTag
+      className={`analysis-pane ${isMobilePage ? 'is-mobile-page' : ''}`}
       aria-label="Article AI analysis"
       aria-labelledby="analysis-article-title"
     >
       <div className="analysis-pane-topbar">
         <span className="analysis-pane-eyebrow">AI Article Analysis</span>
-        <button
-          type="button"
-          className="pane-close-button"
-          onClick={onClose}
-          aria-label="Close analysis panel"
-        >
-          &times;
-        </button>
+        {!isMobilePage && (
+          <button
+            type="button"
+            className="pane-close-button"
+            onClick={() => onClose()}
+            aria-label="Close analysis panel"
+          >
+            &times;
+          </button>
+        )}
       </div>
 
       {showImage && (
@@ -1755,6 +1771,15 @@ function ArticleAnalysisPanel({
         )}
 
         <div className="pane-footer">
+          {isMobilePage && (
+            <button
+              type="button"
+              className="pane-back-button"
+              onClick={() => onClose()}
+            >
+              &larr; Back to Home
+            </button>
+          )}
           {analysis && !loading && (
             <button
               type="button"
@@ -1776,12 +1801,13 @@ function ArticleAnalysisPanel({
           )}
         </div>
       </div>
-    </aside>
+    </ContainerTag>
   );
 }
 
 function App() {
   const [theme, setTheme] = useState(getInitialTheme);
+  const [isMobileView, setIsMobileView] = useState(getInitialIsMobile);
   const [queryInput, setQueryInput] = useState('');
   const [activeQuery, setActiveQuery] = useState('Top Stories');
   const [feedMode, setFeedMode] = useState('homepage');
@@ -1790,8 +1816,6 @@ function App() {
   const [skip, setSkip] = useState(0);
   const [articles, setArticles] = useState([]);
   const [totalArticles, setTotalArticles] = useState(0);
-  const [feedStale, setFeedStale] = useState(false);
-  const [feedCached, setFeedCached] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [hasSearched, setHasSearched] = useState(false);
@@ -1859,6 +1883,40 @@ function App() {
   const ttsPlayerRef = useRef(null);
   const userMenuRef = useRef(null);
   const skipNextAuthFetchRef = useRef(false);
+  const mobileFeedScrollYRef = useRef(0);
+  const restoreMobileScrollRef = useRef(false);
+  const pushedMobileHistoryRef = useRef(false);
+  const selectedArticleRef = useRef(selectedArticle);
+  const isMobileViewRef = useRef(isMobileView);
+  selectedArticleRef.current = selectedArticle;
+  isMobileViewRef.current = isMobileView;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return undefined;
+    }
+    if (typeof window.matchMedia === 'function') {
+      const mediaQuery = window.matchMedia(MOBILE_ARTICLE_PAGE_QUERY);
+      const syncViewport = (event) => {
+        setIsMobileView(Boolean(event.matches));
+      };
+      setIsMobileView(Boolean(mediaQuery.matches));
+      if (typeof mediaQuery.addEventListener === 'function') {
+        mediaQuery.addEventListener('change', syncViewport);
+        return () => mediaQuery.removeEventListener('change', syncViewport);
+      }
+      if (typeof mediaQuery.addListener === 'function') {
+        mediaQuery.addListener(syncViewport);
+        return () => mediaQuery.removeListener(syncViewport);
+      }
+      return undefined;
+    }
+    function handleResize() {
+      setIsMobileView(window.innerWidth <= 768);
+    }
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -2206,8 +2264,6 @@ function App() {
 
       setArticles(Array.isArray(data.articles) ? data.articles : []);
       setTotalArticles(typeof data.total_articles === 'number' ? data.total_articles : 0);
-      setFeedStale(Boolean(data.stale));
-      setFeedCached(Boolean(data.cached));
       setSkip(typeof data.skip === 'number' ? data.skip : nextSkip);
       setHasSearched(true);
       setSearchRevision((prev) => prev + 1);
@@ -2282,8 +2338,6 @@ function App() {
       setTotalArticles(
         typeof cachedData.total_articles === 'number' ? cachedData.total_articles : 0
       );
-      setFeedStale(Boolean(cachedData.stale));
-      setFeedCached(true);
       setSkip(typeof cachedData.skip === 'number' ? cachedData.skip : nextSkip);
       setHasSearched(true);
       setSearchRevision((prev) => prev + 1);
@@ -2312,8 +2366,6 @@ function App() {
 
       setArticles(Array.isArray(data.articles) ? data.articles : []);
       setTotalArticles(typeof data.total_articles === 'number' ? data.total_articles : 0);
-      setFeedStale(Boolean(data.stale));
-      setFeedCached(Boolean(data.cached));
       setSkip(typeof data.skip === 'number' ? data.skip : nextSkip);
       setHasSearched(true);
       setSearchRevision((prev) => prev + 1);
@@ -2365,8 +2417,6 @@ function App() {
 
       setArticles(Array.isArray(data.articles) ? data.articles : []);
       setTotalArticles(typeof data.total_articles === 'number' ? data.total_articles : 0);
-      setFeedStale(Boolean(data.stale));
-      setFeedCached(Boolean(data.cached));
       setSkip(typeof data.skip === 'number' ? data.skip : nextSkip);
       setHasSearched(true);
       setSearchRevision((prev) => prev + 1);
@@ -3041,11 +3091,41 @@ function App() {
     setFactCheckLoading(false);
     setFactCheckStatusText(null);
     setFactCheckError(null);
+    if (isMobileViewRef.current) {
+      if (!selectedArticleRef.current) {
+        mobileFeedScrollYRef.current =
+          typeof window !== 'undefined' && typeof window.scrollY === 'number'
+            ? window.scrollY
+            : 0;
+        if (
+          typeof window !== 'undefined' &&
+          window.history &&
+          typeof window.history.pushState === 'function'
+        ) {
+          try {
+            window.history.pushState(
+              { newsUnbiasedArticleKey: getArticleKey(article) },
+              ''
+            );
+            pushedMobileHistoryRef.current = true;
+          } catch (err) {
+            // Ignore history restrictions in constrained environments.
+          }
+        }
+      }
+      if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        try {
+          window.scrollTo(0, 0);
+        } catch (err) {
+          // Ignore scroll errors in jsdom or non-window environments.
+        }
+      }
+    }
     setSelectedArticle(article);
     loadArticleAnalysis(article);
   }
 
-  function handleClosePanel() {
+  const resetSelectedArticleState = useCallback(() => {
     if (analysisAbortRef.current) {
       analysisAbortRef.current.abort();
     }
@@ -3068,7 +3148,45 @@ function App() {
     setFactCheckLoading(false);
     setFactCheckStatusText(null);
     setFactCheckError(null);
-  }
+  }, []);
+
+  const handleClosePanel = useCallback(
+    ({ fromPopstate = false } = {}) => {
+      if (isMobileViewRef.current) {
+        restoreMobileScrollRef.current = true;
+      }
+      resetSelectedArticleState();
+      if (!fromPopstate && pushedMobileHistoryRef.current) {
+        pushedMobileHistoryRef.current = false;
+        if (
+          typeof window !== 'undefined' &&
+          window.history &&
+          typeof window.history.back === 'function'
+        ) {
+          try {
+            window.history.back();
+          } catch (err) {
+            // Ignore history errors.
+          }
+        }
+      }
+    },
+    [resetSelectedArticleState]
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return undefined;
+    }
+    function handlePopState() {
+      if (pushedMobileHistoryRef.current && selectedArticleRef.current) {
+        pushedMobileHistoryRef.current = false;
+        handleClosePanel({ fromPopstate: true });
+      }
+    }
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [handleClosePanel]);
 
   function handleToggleTheme() {
     setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
@@ -3345,348 +3463,460 @@ function App() {
   const totalPages = Math.max(1, Math.ceil(totalArticles / PAGE_SIZE));
   const startItem = articles.length > 0 ? skip + 1 : 0;
   const endItem = skip + articles.length;
-  const isSplitOpen = Boolean(selectedArticle && articles.length > 0);
+  const isMobileArticlePage = Boolean(isMobileView && selectedArticle);
+  const isSplitOpen = Boolean(!isMobileView && selectedArticle && articles.length > 0);
   const userInitial =
     currentUser && (currentUser.name || currentUser.email)
       ? (currentUser.name || currentUser.email).trim().charAt(0).toUpperCase()
       : '';
 
-  return (
-    <div className="App" data-theme={theme}>
-      <header className="topbar">
-        <div className="topbar-inner">
+  useEffect(() => {
+    if (!isMobileArticlePage && restoreMobileScrollRef.current) {
+      restoreMobileScrollRef.current = false;
+      if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        try {
+          window.scrollTo(0, mobileFeedScrollYRef.current || 0);
+        } catch (err) {
+          // Ignore scroll errors in jsdom or constrained environments.
+        }
+      }
+    }
+  }, [isMobileArticlePage]);
+
+  function handleSelectBriefingFromMenu() {
+    setUserMenuOpen(false);
+    if (isMobileArticlePage) {
+      resetSelectedArticleState();
+      if (pushedMobileHistoryRef.current) {
+        pushedMobileHistoryRef.current = false;
+        if (
+          typeof window !== 'undefined' &&
+          window.history &&
+          typeof window.history.back === 'function'
+        ) {
+          try {
+            window.history.back();
+          } catch (err) {
+            // Ignore history errors.
+          }
+        }
+      }
+      if (!briefingOpen) {
+        handleToggleBriefing();
+      }
+      return;
+    }
+    handleToggleBriefing();
+  }
+
+  function renderHeaderUtilities({ showBriefingOption = true } = {}) {
+    return (
+      <div className="topbar-actions">
+        <div className="user-menu-wrap" ref={userMenuRef}>
           <button
             type="button"
-            className="brand-lockup brand-button"
+            className={`user-icon-button ${currentUser ? 'is-signed-in' : ''}`}
+            aria-label="Account menu"
+            aria-expanded={userMenuOpen}
+            aria-haspopup="true"
             onClick={() => {
-              setQueryInput('');
-              runHomepageFeed(0);
+              setUserMenuOpen((prev) => !prev);
+              setApiKeyError(null);
+              setApiKeyStatus(null);
             }}
-            aria-label="News Unbiased homepage"
           >
-            <img src={logo} alt="News Unbiased logo" className="brand-logo" />
-            <div className="brand-text">
-              <span className="brand-name">News Unbiased</span>
-              <span className="brand-tag">Independent News Lens</span>
-            </div>
+            {currentUser ? (
+              <span className="user-avatar-initial">{userInitial}</span>
+            ) : (
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                className="user-icon-svg"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="8" r="4" />
+                <path d="M4 20c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5" />
+              </svg>
+            )}
+            {currentUser && currentUser.has_google_api_key && (
+              <span className="user-key-dot" title="Google API key configured" />
+            )}
           </button>
 
-          <form className="search-form" onSubmit={handleSubmit} role="search">
-            <label htmlFor="search-query" className="sr-only">
-              Search news topics
-            </label>
-            <input
-              id="search-query"
-              type="search"
-              className="search-input"
-              placeholder="Search topics, events, or regions..."
-              value={queryInput}
-              onChange={(event) => setQueryInput(event.target.value)}
-            />
-            <button
-              type="submit"
-              className="search-button"
-              disabled={loading && feedMode === 'search'}
-            >
-              {loading && feedMode === 'search' ? 'Searching...' : 'Search'}
-            </button>
-          </form>
+          {userMenuOpen && (
+            <div className="user-dropdown" role="menu" aria-label="User account">
+              {!currentUser ? (
+                <>
+                  <div className="user-dropdown-header">
+                    <strong>Your Account</strong>
+                    <span>Sign in with Google or your News Unbiased account.</span>
+                  </div>
+                  {apiKeyError && (
+                    <div className="menu-feedback is-error" role="alert">
+                      {apiKeyError}
+                    </div>
+                  )}
+                  <div className="user-dropdown-actions">
+                    <button
+                      type="button"
+                      className="google-auth-button"
+                      disabled={googleAuthBusy}
+                      onClick={() => handleGoogleLogin({ onError: setApiKeyError })}
+                    >
+                      <GoogleLogoIcon />
+                      <span>
+                        {googleAuthBusy ? 'Connecting...' : 'Continue with Google'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="menu-action-button is-primary"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        setPendingApiKeyAfterAuth(false);
+                        setAuthModalMode('login');
+                      }}
+                    >
+                      Log in
+                    </button>
+                    <button
+                      type="button"
+                      className="menu-action-button"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        setPendingApiKeyAfterAuth(false);
+                        setAuthModalMode('signup');
+                      }}
+                    >
+                      Create account
+                    </button>
+                    <button
+                      type="button"
+                      className="menu-action-link"
+                      onClick={handleOpenApiKeyFlow}
+                    >
+                      Add Google API Key
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="user-dropdown-header">
+                    <strong>{currentUser.name}</strong>
+                    <span>{currentUser.email}</span>
+                    <div className="api-key-badge-row">
+                      <span
+                        className={`api-key-badge ${
+                          currentUser.has_google_api_key ? 'is-set' : ''
+                        }`}
+                      >
+                        {currentUser.has_google_api_key
+                          ? `Google API Key (${currentUser.google_api_key_hint})`
+                          : 'No Google API key added'}
+                      </span>
+                    </div>
+                  </div>
 
-          <div className="topbar-actions">
-            <button
-              type="button"
-              className={`briefing-nav-button ${briefingOpen ? 'is-active' : ''}`}
-              onClick={handleToggleBriefing}
-              aria-pressed={briefingOpen}
-            >
-              <span aria-hidden="true">🎧</span>
-              <span>Daily Briefing</span>
-            </button>
+                  {apiKeyStatus && (
+                    <div className="menu-feedback is-success">{apiKeyStatus}</div>
+                  )}
+                  {apiKeyError && (
+                    <div className="menu-feedback is-error" role="alert">
+                      {apiKeyError}
+                    </div>
+                  )}
 
-            <button
-              type="button"
-              className="theme-toggle"
-              onClick={handleToggleTheme}
-              aria-label={
-                theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'
-              }
-              aria-pressed={theme === 'dark'}
-            >
-              <span className="theme-toggle-icon" aria-hidden="true">
-                {theme === 'light' ? '🌙' : '☀️'}
-              </span>
-              <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
-            </button>
-
-            <div className="user-menu-wrap" ref={userMenuRef}>
-              <button
-                type="button"
-                className={`user-icon-button ${currentUser ? 'is-signed-in' : ''}`}
-                aria-label="Account menu"
-                aria-expanded={userMenuOpen}
-                aria-haspopup="true"
-                onClick={() => {
-                  setUserMenuOpen((prev) => !prev);
-                  setApiKeyError(null);
-                  setApiKeyStatus(null);
-                }}
-              >
-                {currentUser ? (
-                  <span className="user-avatar-initial">{userInitial}</span>
-                ) : (
-                  <svg
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.9"
-                    className="user-icon-svg"
-                    aria-hidden="true"
-                  >
-                    <circle cx="12" cy="8" r="4" />
-                    <path d="M4 20c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5" />
-                  </svg>
-                )}
-                {currentUser && currentUser.has_google_api_key && (
-                  <span className="user-key-dot" title="Google API key configured" />
-                )}
-              </button>
-
-              {userMenuOpen && (
-                <div className="user-dropdown" role="menu" aria-label="User account">
-                  {!currentUser ? (
-                    <>
-                      <div className="user-dropdown-header">
-                        <strong>Your Account</strong>
-                        <span>Sign in with Google or your News Unbiased account.</span>
+                  {showApiKeyForm ? (
+                    <form className="api-key-form" onSubmit={handleSaveApiKey}>
+                      <label htmlFor="google-api-key-input">
+                        Google API Key
+                      </label>
+                      <input
+                        id="google-api-key-input"
+                        type="password"
+                        autoComplete="off"
+                        spellCheck={false}
+                        placeholder="AIza..."
+                        value={apiKeyInput}
+                        onChange={(event) => setApiKeyInput(event.target.value)}
+                      />
+                      <div className="api-key-guide" aria-label="How to get a Gemini API key">
+                        <p className="api-key-guide-title">
+                          Where to find or create your Gemini API key:
+                        </p>
+                        <ol className="api-key-guide-steps">
+                          <li>
+                            Visit{' '}
+                            <a
+                              href="https://aistudio.google.com/apikey"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              Google AI Studio
+                            </a>{' '}
+                            and sign in with your Google account.
+                          </li>
+                          <li>
+                            Click <strong>Create API key</strong> (or copy an existing{' '}
+                            <code>AIza...</code> key).
+                          </li>
+                          <li>Paste the key above and click Save key.</li>
+                        </ol>
                       </div>
-                      {apiKeyError && (
-                        <div className="menu-feedback is-error" role="alert">
-                          {apiKeyError}
-                        </div>
-                      )}
-                      <div className="user-dropdown-actions">
+                      <div className="api-key-form-buttons">
                         <button
-                          type="button"
-                          className="google-auth-button"
-                          disabled={googleAuthBusy}
-                          onClick={() => handleGoogleLogin({ onError: setApiKeyError })}
-                        >
-                          <GoogleLogoIcon />
-                          <span>
-                            {googleAuthBusy ? 'Connecting...' : 'Continue with Google'}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
+                          type="submit"
                           className="menu-action-button is-primary"
-                          onClick={() => {
-                            setUserMenuOpen(false);
-                            setPendingApiKeyAfterAuth(false);
-                            setAuthModalMode('login');
-                          }}
+                          disabled={apiKeySaving}
                         >
-                          Log in
+                          {apiKeySaving ? 'Saving...' : 'Save key'}
                         </button>
                         <button
                           type="button"
                           className="menu-action-button"
                           onClick={() => {
-                            setUserMenuOpen(false);
-                            setPendingApiKeyAfterAuth(false);
-                            setAuthModalMode('signup');
+                            setShowApiKeyForm(false);
+                            setApiKeyError(null);
                           }}
+                          disabled={apiKeySaving}
                         >
-                          Create account
-                        </button>
-                        <button
-                          type="button"
-                          className="menu-action-link"
-                          onClick={handleOpenApiKeyFlow}
-                        >
-                          Add Google API Key
+                          Cancel
                         </button>
                       </div>
-                    </>
+                    </form>
                   ) : (
-                    <>
-                      <div className="user-dropdown-header">
-                        <strong>{currentUser.name}</strong>
-                        <span>{currentUser.email}</span>
-                        <div className="api-key-badge-row">
-                          <span
-                            className={`api-key-badge ${
-                              currentUser.has_google_api_key ? 'is-set' : ''
-                            }`}
-                          >
-                            {currentUser.has_google_api_key
-                              ? `Google API Key (${currentUser.google_api_key_hint})`
-                              : 'No Google API key added'}
-                          </span>
-                        </div>
-                      </div>
+                    <div className="user-dropdown-actions">
+                      <button
+                        type="button"
+                        className="menu-action-button is-primary"
+                        onClick={() => {
+                          setShowApiKeyForm(true);
+                          setApiKeyError(null);
+                          setApiKeyStatus(null);
+                        }}
+                      >
+                        {currentUser.has_google_api_key
+                          ? 'Update Google API Key'
+                          : 'Add Google API Key'}
+                      </button>
 
-                      {apiKeyStatus && (
-                        <div className="menu-feedback is-success">{apiKeyStatus}</div>
-                      )}
-                      {apiKeyError && (
-                        <div className="menu-feedback is-error" role="alert">
-                          {apiKeyError}
-                        </div>
-                      )}
-
-                      {showApiKeyForm ? (
-                        <form className="api-key-form" onSubmit={handleSaveApiKey}>
-                          <label htmlFor="google-api-key-input">
-                            Google API Key
-                          </label>
-                          <input
-                            id="google-api-key-input"
-                            type="password"
-                            autoComplete="off"
-                            spellCheck={false}
-                            placeholder="AIza..."
-                            value={apiKeyInput}
-                            onChange={(event) => setApiKeyInput(event.target.value)}
-                          />
-                          <div className="api-key-guide" aria-label="How to get a Gemini API key">
-                            <p className="api-key-guide-title">
-                              Where to find or create your Gemini API key:
-                            </p>
-                            <ol className="api-key-guide-steps">
-                              <li>
-                                Visit{' '}
-                                <a
-                                  href="https://aistudio.google.com/apikey"
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                >
-                                  Google AI Studio
-                                </a>{' '}
-                                and sign in with your Google account.
-                              </li>
-                              <li>
-                                Click <strong>Create API key</strong> (or copy an existing{' '}
-                                <code>AIza...</code> key).
-                              </li>
-                              <li>Paste the key above and click Save key.</li>
-                            </ol>
-                          </div>
-                          <div className="api-key-form-buttons">
-                            <button
-                              type="submit"
-                              className="menu-action-button is-primary"
-                              disabled={apiKeySaving}
-                            >
-                              {apiKeySaving ? 'Saving...' : 'Save key'}
-                            </button>
-                            <button
-                              type="button"
-                              className="menu-action-button"
-                              onClick={() => {
-                                setShowApiKeyForm(false);
-                                setApiKeyError(null);
-                              }}
-                              disabled={apiKeySaving}
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        </form>
-                      ) : (
-                        <div className="user-dropdown-actions">
-                          <button
-                            type="button"
-                            className="menu-action-button is-primary"
-                            onClick={() => {
-                              setShowApiKeyForm(true);
-                              setApiKeyError(null);
-                              setApiKeyStatus(null);
-                            }}
-                          >
-                            {currentUser.has_google_api_key
-                              ? 'Update Google API Key'
-                              : 'Add Google API Key'}
-                          </button>
-
-                          {!currentUser.has_google_api_key && (
-                            <details className="api-key-help-details">
-                              <summary>How to get a Gemini API key</summary>
-                              <ol className="api-key-guide-steps">
-                                <li>
-                                  Open{' '}
-                                  <a
-                                    href="https://aistudio.google.com/apikey"
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                  >
-                                    Google AI Studio
-                                  </a>{' '}
-                                  and sign in.
-                                </li>
-                                <li>
-                                  Click <strong>Create API key</strong> or copy your existing{' '}
-                                  <code>AIza...</code> key.
-                                </li>
-                                <li>Return here, click Add Google API Key, and save it.</li>
-                              </ol>
-                            </details>
-                          )}
-
-                          {currentUser.has_google_api_key && (
-                            <button
-                              type="button"
-                              className="menu-action-button"
-                              onClick={handleRemoveApiKey}
-                              disabled={apiKeySaving}
-                            >
-                              Remove Google API Key
-                            </button>
-                          )}
-                        </div>
+                      {!currentUser.has_google_api_key && (
+                        <details className="api-key-help-details">
+                          <summary>How to get a Gemini API key</summary>
+                          <ol className="api-key-guide-steps">
+                            <li>
+                              Open{' '}
+                              <a
+                                href="https://aistudio.google.com/apikey"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                Google AI Studio
+                              </a>{' '}
+                              and sign in.
+                            </li>
+                            <li>
+                              Click <strong>Create API key</strong> or copy your existing{' '}
+                              <code>AIza...</code> key.
+                            </li>
+                            <li>Return here, click Add Google API Key, and save it.</li>
+                          </ol>
+                        </details>
                       )}
 
-                      <div className="user-dropdown-footer">
+                      {currentUser.has_google_api_key && (
                         <button
                           type="button"
-                          className="menu-action-button is-logout"
-                          onClick={handleLogout}
+                          className="menu-action-button"
+                          onClick={handleRemoveApiKey}
+                          disabled={apiKeySaving}
                         >
-                          Log out
+                          Remove Google API Key
                         </button>
-                      </div>
-                    </>
+                      )}
+                    </div>
                   )}
+                </>
+              )}
+
+              <div className="user-dropdown-options" aria-label="App options">
+                {showBriefingOption && (
+                  <button
+                    type="button"
+                    className={`menu-option-button ${briefingOpen ? 'is-active' : ''}`}
+                    onClick={handleSelectBriefingFromMenu}
+                    aria-pressed={briefingOpen}
+                  >
+                    <span className="menu-option-label">
+                      <span aria-hidden="true">🎧</span>
+                      <span>Daily Briefing</span>
+                    </span>
+                    <span className="menu-option-state">
+                      {briefingOpen ? 'Open' : 'Audio'}
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  className="menu-option-button"
+                  onClick={handleToggleTheme}
+                  aria-label={
+                    theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'
+                  }
+                  aria-pressed={theme === 'dark'}
+                >
+                  <span className="menu-option-label">
+                    <span className="theme-toggle-icon" aria-hidden="true">
+                      {theme === 'light' ? '🌙' : '☀️'}
+                    </span>
+                    <span>{theme === 'light' ? 'Dark mode' : 'Light mode'}</span>
+                  </span>
+                  <span className="menu-option-state">
+                    {theme === 'light' ? 'Off' : 'On'}
+                  </span>
+                </button>
+              </div>
+
+              {currentUser && (
+                <div className="user-dropdown-footer">
+                  <button
+                    type="button"
+                    className="menu-action-button is-logout"
+                    onClick={handleLogout}
+                  >
+                    Log out
+                  </button>
                 </div>
               )}
             </div>
-          </div>
+          )}
         </div>
+      </div>
+    );
+  }
 
-        <nav className="topic-ribbon" aria-label="News categories">
-          <div className="topic-ribbon-inner">
-            {categories.map((cat) => {
-              const isActive =
-                (cat.id === DEFAULT_CATEGORY_ID &&
-                  feedMode === 'homepage' &&
-                  activeCategory === DEFAULT_CATEGORY_ID) ||
-                (feedMode === 'category' && activeCategory === cat.id);
-              return (
+  return (
+    <div className="App" data-theme={theme}>
+      {isMobileArticlePage ? (
+        <>
+          <header className="topbar mobile-article-header">
+            <div className="topbar-inner mobile-article-topbar-inner">
+              <button
+                type="button"
+                className="mobile-back-button"
+                onClick={() => handleClosePanel()}
+                aria-label="Back to home"
+              >
+                <span aria-hidden="true">&larr;</span>
+                <span>Back to Home</span>
+              </button>
+
+              {renderHeaderUtilities()}
+            </div>
+          </header>
+
+          <main className="main-content is-mobile-article-page">
+            <ArticleAnalysisPanel
+              article={selectedArticle}
+              analysis={analysisByKey[getArticleKey(selectedArticle)] || null}
+              loading={analysisLoading}
+              loadingMessage={analysisStatusText}
+              error={analysisError}
+              comparison={comparisonByKey[getArticleKey(selectedArticle)] || null}
+              comparisonLoading={comparisonLoading}
+              comparisonStatusText={comparisonStatusText}
+              comparisonError={comparisonError}
+              factCheck={factCheckByKey[getArticleKey(selectedArticle)] || null}
+              factCheckLoading={factCheckLoading}
+              factCheckStatusText={factCheckStatusText}
+              factCheckError={factCheckError}
+              isSignedIn={Boolean(currentUser)}
+              isMobilePage
+              onClose={() => handleClosePanel()}
+              onRetry={() => loadArticleAnalysis(selectedArticle, { force: true })}
+              onReanalyze={() => loadArticleAnalysis(selectedArticle, { force: true })}
+              onCompare={() => loadArticleComparison(selectedArticle, { force: false })}
+              onRetryComparison={() => loadArticleComparison(selectedArticle, { force: true })}
+              onRecompare={() => loadArticleComparison(selectedArticle, { force: true })}
+              onFactCheck={() => loadArticleFactCheck(selectedArticle, { force: false })}
+              onRetryFactCheck={() => loadArticleFactCheck(selectedArticle, { force: true })}
+              onRecheckFactCheck={() => loadArticleFactCheck(selectedArticle, { force: true })}
+              onOpenApiKeySetup={handleOpenApiKeyFlow}
+            />
+          </main>
+        </>
+      ) : (
+        <>
+          <header className="topbar">
+            <div className="topbar-inner">
+              <button
+                type="button"
+                className="brand-lockup brand-button"
+                onClick={() => {
+                  setQueryInput('');
+                  runHomepageFeed(0);
+                }}
+                aria-label="News Unbiased homepage"
+              >
+                <img src={logo} alt="News Unbiased logo" className="brand-logo" />
+                <div className="brand-text">
+                  <span className="brand-name">News Unbiased</span>
+                  <span className="brand-tag">Independent News Lens</span>
+                </div>
+              </button>
+
+              <form className="search-form" onSubmit={handleSubmit} role="search">
+                <label htmlFor="search-query" className="sr-only">
+                  Search news topics
+                </label>
+                <input
+                  id="search-query"
+                  type="search"
+                  className="search-input"
+                  placeholder="Search topics, events, or regions..."
+                  value={queryInput}
+                  onChange={(event) => setQueryInput(event.target.value)}
+                />
                 <button
-                  key={cat.id}
-                  type="button"
-                  className={`topic-pill ${isActive ? 'is-active' : ''}`}
-                  aria-pressed={isActive}
-                  onClick={() => handleCategoryClick(cat.id)}
+                  type="submit"
+                  className="search-button"
+                  disabled={loading && feedMode === 'search'}
                 >
-                  {cat.name}
+                  {loading && feedMode === 'search' ? 'Searching...' : 'Search'}
                 </button>
-              );
-            })}
-          </div>
-        </nav>
-      </header>
+              </form>
 
-      <main className={`main-content ${isSplitOpen ? 'is-split-view' : ''}`}>
+              {renderHeaderUtilities()}
+            </div>
+
+            <nav className="topic-ribbon" aria-label="News categories">
+              <div className="topic-ribbon-inner">
+                {categories.map((cat) => {
+                  const isActive =
+                    (cat.id === DEFAULT_CATEGORY_ID &&
+                      feedMode === 'homepage' &&
+                      activeCategory === DEFAULT_CATEGORY_ID) ||
+                    (feedMode === 'category' && activeCategory === cat.id);
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      className={`topic-pill ${isActive ? 'is-active' : ''}`}
+                      aria-pressed={isActive}
+                      onClick={() => handleCategoryClick(cat.id)}
+                    >
+                      {cat.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </nav>
+          </header>
+
+          <main className={`main-content ${isSplitOpen ? 'is-split-view' : ''}`}>
         {briefingOpen && (
           <DailyBriefingSection
             briefing={briefingByDuration[briefingDuration] || null}
@@ -3765,13 +3995,6 @@ function App() {
                     Showing {startItem}&ndash;{endItem} of {totalArticles} stories
                   </span>
                 </div>
-                <span className="saved-badge">
-                  {feedStale
-                    ? 'Cached fallback feed'
-                    : feedCached
-                      ? 'Cached RSS feed'
-                      : 'Live RSS feed'}
-                </span>
               </div>
 
               <ul className="article-grid">
@@ -3848,6 +4071,8 @@ function App() {
           </div>
         )}
       </main>
+        </>
+      )}
 
       {authModalMode && (
         <AuthModal

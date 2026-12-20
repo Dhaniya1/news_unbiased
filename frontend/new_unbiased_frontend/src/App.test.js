@@ -38,6 +38,10 @@ describe('News Unbiased RSS-first frontend integration', () => {
     const appRoot = document.querySelector('.App');
     expect(appRoot).toHaveAttribute('data-theme', 'light');
 
+    // Light/dark switch lives inside the user menu options rather than directly in the header
+    expect(screen.queryByRole('button', { name: /switch to dark mode/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Account menu' }));
     const toggle = screen.getByRole('button', { name: /switch to dark mode/i });
     fireEvent.click(toggle);
 
@@ -104,7 +108,7 @@ describe('News Unbiased RSS-first frontend integration', () => {
     await waitFor(() => {
       expect(screen.getByText('Homepage Top Story - Reuters')).toBeInTheDocument();
     });
-    expect(screen.getByText('Cached RSS feed')).toBeInTheDocument();
+    expect(screen.queryByText(/Cached RSS feed|Live RSS feed|Cached fallback feed/i)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/per page/i)).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /next/i }));
@@ -1956,7 +1960,9 @@ describe('News Unbiased RSS-first frontend integration', () => {
       render(<App />);
       await screen.findByText('Grid treaty signed in Brussels - AP');
 
-      // Open Daily Briefing -> 404 latest renders helpful empty state
+      // Open Daily Briefing from User menu options -> 404 latest renders helpful empty state
+      expect(screen.queryByRole('button', { name: /daily briefing/i })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Account menu' }));
       fireEvent.click(screen.getByRole('button', { name: /daily briefing/i }));
       await screen.findByText('Your Daily News Briefing');
       await screen.findByText(/No standard audio briefing is loaded yet/i);
@@ -2492,5 +2498,126 @@ describe('News Unbiased RSS-first frontend integration', () => {
     const visitLink = await screen.findByRole('link', { name: 'Visit article' });
     expect(visitLink).toHaveAttribute('href', 'https://news.example.com/safe-story');
     expect(visitLink).toHaveAttribute('rel', 'noopener noreferrer');
+  });
+
+  test('opens article analysis as a dedicated full page on mobile viewports with Back to Home and browser popstate', async () => {
+    const originalMatchMedia = window.matchMedia;
+    const originalScrollTo = window.scrollTo;
+    const pushStateSpy = jest.spyOn(window.history, 'pushState');
+    const backSpy = jest.spyOn(window.history, 'back').mockImplementation(() => {});
+    const scrollCalls = [];
+
+    window.matchMedia = jest.fn().mockImplementation((query) => ({
+      matches: query === '(max-width: 768px)',
+      media: query,
+      addEventListener: jest.fn(),
+      removeEventListener: jest.fn(),
+      addListener: jest.fn(),
+      removeListener: jest.fn(),
+    }));
+    window.scrollTo = jest.fn((x, y) => scrollCalls.push([x, y]));
+    Object.defineProperty(window, 'scrollY', { value: 340, configurable: true, writable: true });
+
+    window.localStorage.setItem('news_unbiased_token', 'jwt-mobile-user');
+
+    try {
+      jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+        if (url.includes('/auth/me')) {
+          return jsonResponse({
+            id: 11,
+            name: 'Mobile Reader',
+            email: 'mobile@example.com',
+            has_google_api_key: true,
+            google_api_key_hint: '••••1234',
+          });
+        }
+        if (url.includes('/auth/config')) {
+          return jsonResponse({ google_client_id: null, google_login_enabled: false });
+        }
+        if (url.includes('/homepage')) {
+          return jsonResponse({
+            query: 'Top Stories',
+            total_articles: 2,
+            skip: 0,
+            limit: 15,
+            articles: [
+              {
+                id: null,
+                title: 'Mobile Lead Headline - Reuters',
+                link: 'https://news.example.com/mobile-lead',
+                published: '2026-12-20T10:00:00Z',
+                content: 'Lead story snippet',
+                img_url: 'https://cdn.example.com/lead.jpg',
+                source: 'Reuters',
+              },
+              {
+                id: null,
+                title: 'Second Feed Story - BBC',
+                link: 'https://news.example.com/second-story',
+                published: '2026-12-20T09:00:00Z',
+                content: 'Second story snippet',
+                img_url: null,
+                source: 'BBC',
+              },
+            ],
+          });
+        }
+        if (url.includes('/articles/analyze')) {
+          return jsonResponse({
+            article_id: 501,
+            status: 'completed',
+            summary: 'Focused mobile AI analysis summary.',
+            is_political: false,
+            bias_leaning: null,
+            bias_leaning_score: null,
+            bias_score: 18,
+            bias_explanation: 'Balanced reporting across primary quotes.',
+            key_indicators: ['Direct official quote'],
+            analysis_source: 'full_article',
+            cached: true,
+          });
+        }
+        return jsonResponse({ images: {}, images_by_link: {} });
+      });
+
+      const { container } = render(<App />);
+
+      const firstCard = await screen.findByText('Mobile Lead Headline - Reuters');
+      expect(screen.getByText('Second Feed Story - BBC')).toBeInTheDocument();
+      expect(screen.getByRole('search')).toBeInTheDocument();
+
+      // Open article on mobile -> switches to dedicated page, hiding homepage grid/search/pagination
+      fireEvent.click(firstCard);
+
+      await screen.findByText('Focused mobile AI analysis summary.');
+      expect(screen.queryByText('Second Feed Story - BBC')).not.toBeInTheDocument();
+      expect(screen.queryByRole('search')).not.toBeInTheDocument();
+      expect(container.querySelector('.analysis-pane')).toHaveClass('is-mobile-page');
+      expect(pushStateSpy).toHaveBeenCalled();
+      expect(scrollCalls).toContainEqual([0, 0]);
+
+      // Tap header "Back to home" button -> returns to homepage feed & restores scroll position
+      fireEvent.click(screen.getByRole('button', { name: 'Back to home' }));
+
+      await screen.findByText('Second Feed Story - BBC');
+      expect(screen.getByRole('search')).toBeInTheDocument();
+      expect(container.querySelector('.analysis-pane')).toBeNull();
+      expect(backSpy).toHaveBeenCalled();
+      expect(scrollCalls[scrollCalls.length - 1]).toEqual([0, 340]);
+
+      // Open again, then trigger native browser Back (popstate)
+      fireEvent.click(screen.getByText('Mobile Lead Headline - Reuters'));
+      await screen.findByText('Focused mobile AI analysis summary.');
+      expect(screen.queryByText('Second Feed Story - BBC')).not.toBeInTheDocument();
+
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      await screen.findByText('Second Feed Story - BBC');
+      expect(container.querySelector('.analysis-pane')).toBeNull();
+    } finally {
+      window.matchMedia = originalMatchMedia;
+      window.scrollTo = originalScrollTo;
+      pushStateSpy.mockRestore();
+      backSpy.mockRestore();
+    }
   });
 });
