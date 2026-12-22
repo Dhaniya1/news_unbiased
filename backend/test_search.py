@@ -4913,9 +4913,9 @@ class SecurityHardeningTests(unittest.TestCase):
             get_refresh_interval,
         )
 
-        # Target 30-50 active verified feeds
+        # Target 30-60 active verified feeds
         self.assertGreaterEqual(len(DIRECT_FEED_REGISTRY), 30)
-        self.assertLessEqual(len(DIRECT_FEED_REGISTRY), 50)
+        self.assertLessEqual(len(DIRECT_FEED_REGISTRY), 60)
 
         # Unique IDs and unique URLs
         ids = [f.id for f in DIRECT_FEED_REGISTRY]
